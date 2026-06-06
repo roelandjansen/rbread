@@ -33,11 +33,17 @@ static uint32_t u32le(const uint8_t *p)
 }
 
 /*
- * Return a pointer to the start of page [index] within the raw data buffer.
+ * Return a pointer to the start of page [index] within the raw data buffer,
+ * or NULL if the page would exceed the file.
  */
 static const uint8_t *page_ptr(const pdb_db_t *db, uint32_t index)
 {
-	return db->data + (size_t)index * db->page_size;
+	size_t offset = (size_t)index * db->page_size;
+
+	if (offset + db->page_size > db->data_len)
+		return NULL;
+
+	return db->data + offset;
 }
 
 /*
