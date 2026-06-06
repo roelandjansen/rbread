@@ -342,6 +342,16 @@ const char *pdb_file_type_str(uint8_t file_type);
  */
 char *pdb_decode_string(const uint8_t *base, uint16_t offset);
 
+//
+// Playback
+//
+
+/*
+ * Play a track using mplayer. Constructs the full path from root and
+ * track file_path, then spawns mplayer. Returns 0 on success, -1 on error.
+ */
+int pdb_play_track(const char *usb_root, const pdb_track_t *track);
+
 #ifdef __cplusplus
 }
 #endif
