@@ -949,7 +949,61 @@ int main(int argc, char *argv[])
 	/* normal mode: discover paths from USB root */
 	rbx_paths_t paths;
 
-	if (discover_paths(argv[1], &paths) != 0)
+	/*
+	 * If the supplied path does not exist, try to find a matching USB
+	 * volume under /run/media/$USER/.  A candidate is accepted when it
+	 * contains at least one of the known PDB paths.
+	 */
+	const char *usb_root = argv[1];
+	char        auto_root[PATH_MAX_LEN] = "";
+
+	if (!path_exists(usb_root)) {
+		const char *user = getenv("USER");
+
+		if (user && *user) {
+			char media_base[PATH_MAX_LEN];
+			snprintf(media_base, sizeof media_base, "/run/media/%s", user);
+
+			DIR *dh = opendir(media_base);
+			if (dh) {
+				const char *pdb_candidates[] = {
+					"/PIONEER/rekordbox/export.pdb",
+					"/Contents/Pioneer/rekordbox/export.pdb",
+					"/PIONEER/USBEXPORT/export.pdb",
+					NULL
+				};
+
+				struct dirent *de;
+				while ((de = readdir(dh)) != NULL && auto_root[0] == '\0') {
+					if (de->d_name[0] == '.')
+						continue;
+
+					for (const char **p = pdb_candidates; *p; p++) {
+						char probe[PATH_MAX_LEN];
+						int  n = snprintf(probe, sizeof probe, "%s/%s%s",
+						                  media_base, de->d_name, *p);
+						if (n <= 0 || (size_t)n >= sizeof probe)
+							continue;
+						if (path_exists(probe)) {
+							n = snprintf(auto_root, sizeof auto_root,
+							             "%s/%s", media_base, de->d_name);
+							if (n <= 0 || (size_t)n >= sizeof auto_root)
+								auto_root[0] = '\0';
+							break;
+						}
+					}
+				}
+				closedir(dh);
+			}
+		}
+
+		if (auto_root[0] != '\0') {
+			fprintf(stderr, "note: using USB volume %s\n", auto_root);
+			usb_root = auto_root;
+		}
+	}
+
+	if (discover_paths(usb_root, &paths) != 0)
 		return 1;
 
 	pdb_db_t *db = pdb_open(paths.pdb_path);
@@ -982,7 +1036,13 @@ int main(int argc, char *argv[])
 		if (argc < 4) {
 			fprintf(stderr, "track: missing id\n");
 		} else {
-			cmd_track(db, &paths, (uint32_t)strtoul(argv[3], NULL, 10));
+			char   *end;
+			long    v = strtol(argv[3], &end, 10);
+			if (*end != '\0' || v <= 0) {
+				fprintf(stderr, "error: invalid track id '%s'\n", argv[3]);
+			} else {
+				cmd_track(db, &paths, (uint32_t)v);
+			}
 		}
 	} else if (strcmp(subcmd, "history") == 0) {
 		cmd_history(db);
@@ -996,7 +1056,13 @@ int main(int argc, char *argv[])
 		if (argc < 4) {
 			fprintf(stderr, "play: missing track id\n");
 		} else {
-			cmd_play(db, &paths, (uint32_t)strtoul(argv[3], NULL, 10));
+			char   *end;
+			long    v = strtol(argv[3], &end, 10);
+			if (*end != '\0' || v <= 0) {
+				fprintf(stderr, "error: invalid track id '%s'\n", argv[3]);
+			} else {
+				cmd_play(db, &paths, (uint32_t)v);
+			}
 		}
 	} else {
 		fprintf(stderr, "unknown command '%s'\n", subcmd);

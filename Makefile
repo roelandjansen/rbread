@@ -6,7 +6,10 @@ TARGET  = rbxread
 SRCS    = src/pdb.c src/anlz.c src/rbxread.c
 OBJS    = $(SRCS:src/%.c=build/%.o)
 
-.PHONY: all clean
+DIST_NAME = rbxread.tar.gz
+DIST_FILES = $(wildcard *.md) $(wildcard src/*.c) $(wildcard include/*.h) LICENSE Makefile
+
+.PHONY: all clean dist
 
 all: build $(TARGET)
 
@@ -19,5 +22,9 @@ build/%.o: src/%.c
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) $(OBJS) -o $@ $(LDFLAGS)
 
+dist:
+	tar -czf $(DIST_NAME) $(DIST_FILES)
+	@printf 'created %s\n' $(DIST_NAME)
+
 clean:
-	rm -rf build $(TARGET)
+	rm -rf build $(TARGET) $(DIST_NAME) 
