@@ -170,7 +170,7 @@ static void build_anlz_path(const rbx_paths_t *paths, const char *analyze_path,
 
 static void print_bar(void)
 {
-	printf("--------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n");
+	printf("----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n");
 }
 
 /*
@@ -230,6 +230,30 @@ static void print_utf8_col(const char *s, int width)
 		putchar(' ');
 }
 
+/*
+ * Format a sample rate in Hz as a compact kHz string: 44100 -> "44.1",
+ * 48000 -> "48", 88200 -> "88.2", 96000 -> "96".  Falls back to the raw
+ * Hz value for any rate that doesn't divide evenly to a round kHz figure.
+ */
+static void fmt_sample_rate(uint32_t hz, char *buf, size_t bufsz)
+{
+	if (hz == 0) {
+		buf[0] = '\0';
+		return;
+	}
+
+	uint32_t khz     = hz / 1000;
+	uint32_t remainder = hz % 1000;
+
+	if (remainder == 0) {
+		snprintf(buf, bufsz, "%u", khz);
+	} else if (remainder % 100 == 0) {
+		snprintf(buf, bufsz, "%u.%u", khz, remainder / 100);
+	} else {
+		snprintf(buf, bufsz, "%uHz", hz);
+	}
+}
+
 static void print_track_oneline(const pdb_db_t *db, const pdb_track_t *t)
 {
 	const pdb_artist_t *artist = pdb_find_artist(db, t->artist_id);
@@ -237,6 +261,9 @@ static void print_track_oneline(const pdb_db_t *db, const pdb_track_t *t)
 	const pdb_genre_t  *genre  = pdb_find_genre(db, t->genre_id);
 	const pdb_label_t  *label  = pdb_find_label(db, t->label_id);
 	const pdb_key_t    *key    = pdb_find_key(db, t->key_id);
+
+	char sr[16];
+	fmt_sample_rate(t->sample_rate, sr, sizeof sr);
 
 	printf("  %5u | ", t->id);
 	print_utf8_col(t->title ? t->title : "(no title)",            40);
@@ -252,7 +279,7 @@ static void print_track_oneline(const pdb_db_t *db, const pdb_track_t *t)
 	print_utf8_col(label && label->name ? label->name : "",       15);
 	printf(" | %4u | ", t->year);
 	print_utf8_col(key && key->name ? key->name : "",              5);
-	putchar('\n');
+	printf(" | %-4s\n", sr);
 }
 
 static void print_track_csv(const pdb_db_t *db, const pdb_track_t *t)
@@ -265,7 +292,7 @@ static void print_track_csv(const pdb_db_t *db, const pdb_track_t *t)
 
 	/* Escape CSV fields: replace " with "" */
 	#define CSV_STR(s) ((s) ? (s) : "")
-	
+
 	printf("%u,", t->id);
 	printf("\"%s\",", CSV_STR(t->title));
 	printf("\"%s\",", artist && artist->name ? artist->name : "");
@@ -278,15 +305,16 @@ static void print_track_csv(const pdb_db_t *db, const pdb_track_t *t)
 	printf("%u,", t->year);
 	printf("%u,", t->rating);
 	printf("%u,", t->bit_rate);
+	printf("%u,", t->sample_rate);
 	printf("\"%s\",", CSV_STR(t->comment));
 	printf("\"%s\"\n", CSV_STR(t->file_path));
-	
+
 	#undef CSV_STR
 }
 
 static void print_track_header(void)
 {
-	printf("     ID | %-40s | %-25s | %-20s | %-15s |  Time  |    BPM | %-15s | Year | %-5s\n",
+	printf("     ID | %-40s | %-25s | %-20s | %-15s |  Time  |    BPM | %-15s | Year | %-5s | kHz\n",
 	       "Title", "Artist", "Album", "Genre", "Label", "Key");
 	print_bar();
 }
@@ -322,26 +350,68 @@ static void cmd_summary(const pdb_db_t *db, const rbx_paths_t *paths)
 // Subcommand: tracks
 //
 
+static int cmp_track_id(const void *a, const void *b)
+{
+	const pdb_track_t *ta = (const pdb_track_t *)a;
+	const pdb_track_t *tb = (const pdb_track_t *)b;
+
+	if (ta->id < tb->id) return -1;
+	if (ta->id > tb->id) return  1;
+	return 0;
+}
+
+/*
+ * Return a sorted (by track ID) copy of the track array.
+ * Caller must free() the returned pointer.
+ * Returns NULL on allocation failure.
+ */
+static pdb_track_t *sorted_tracks(const pdb_db_t *db)
+{
+	if (db->num_tracks == 0)
+		return NULL;
+
+	pdb_track_t *copy = malloc(db->num_tracks * sizeof *copy);
+	if (!copy)
+		return NULL;
+
+	memcpy(copy, db->tracks, db->num_tracks * sizeof *copy);
+	qsort(copy, db->num_tracks, sizeof *copy, cmp_track_id);
+	return copy;
+}
+
 static void cmd_tracks(const pdb_db_t *db)
 {
 	printf("All tracks (%zu)\n", db->num_tracks);
 	print_bar();
 	print_track_header();
 
-	for (size_t i = 0; i < db->num_tracks; i++)
-		print_track_oneline(db, &db->tracks[i]);
+	pdb_track_t *sorted = sorted_tracks(db);
+	if (!sorted) {
+		fprintf(stderr, "error: out of memory\n");
+		return;
+	}
 
+	for (size_t i = 0; i < db->num_tracks; i++)
+		print_track_oneline(db, &sorted[i]);
+
+	free(sorted);
 	print_bar();
 }
 
 static void cmd_tracks_csv(const pdb_db_t *db)
 {
-	/* Print CSV header */
-	printf("ID,Title,Artist,Album,Genre,Label,Key,Duration,BPM,Year,Rating,Bitrate,Comment,FilePath\n");
-	
-	/* Print all tracks */
+	printf("ID,Title,Artist,Album,Genre,Label,Key,Duration,BPM,Year,Rating,Bitrate,SampleRate,Comment,FilePath\n");
+
+	pdb_track_t *sorted = sorted_tracks(db);
+	if (!sorted) {
+		fprintf(stderr, "error: out of memory\n");
+		return;
+	}
+
 	for (size_t i = 0; i < db->num_tracks; i++)
-		print_track_csv(db, &db->tracks[i]);
+		print_track_csv(db, &sorted[i]);
+
+	free(sorted);
 }
 
 //
