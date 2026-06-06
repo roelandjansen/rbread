@@ -640,13 +640,6 @@ static void debug_pdb(const char *path)
 		       first_page, db->data_len, page_size);
 	}
 	
-	/* dump parsed artists */
-	printf("\nParsed artists (%zu):\n", db->num_artists);
-	for (size_t i = 0; i < db->num_artists && i < 20; i++) {
-		const pdb_artist_t *a = &db->artists[i];
-		printf("  [%zu] id=%u name=\"%s\"\n", i, a->id, a->name ? a->name : "(null)");
-	}
-	
 	/* dump first few tracks with all fields */
 	printf("\nFirst 5 tracks (parsed):\n");
 	for (size_t i = 0; i < db->num_tracks && i < 5; i++) {

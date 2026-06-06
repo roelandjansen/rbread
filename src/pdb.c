@@ -485,7 +485,7 @@ static int walk_table(const pdb_db_t *db, uint32_t table_index,
 		const pdb_page_header_t *hdr = (const pdb_page_header_t *)page;
 
 		/* Only process pages that match our table type */
-		if (hdr->table_type == table_index) {
+		if (hdr->table_type == tptrs[table_index].type) {
 			page_iterate_rows(page, db->page_size, walk_row_callback, &ctx);
 		}
 
@@ -662,19 +662,24 @@ static int parse_history_entry_row(const uint8_t *r, dyn_array_t *arr)
 
 //
 // Find the table index for a given pdb_table_type_t
-// Table index directly equals table type in the pointer array.
+// Searches the table pointer array for matching type field.
 //
 
 static int find_table_index(const pdb_db_t *db, pdb_table_type_t type,
                              uint32_t *out_index)
 {
 	const pdb_file_header_t *fhdr = (const pdb_file_header_t *)db->data;
+	const pdb_table_ptr_t   *tptrs = (const pdb_table_ptr_t *)
+	                                  (db->data + sizeof(pdb_file_header_t));
 
-	if ((uint32_t)type >= fhdr->num_tables)
-		return -1;
+	for (uint32_t i = 0; i < fhdr->num_tables; i++) {
+		if (tptrs[i].type == (uint32_t)type) {
+			*out_index = i;
+			return 0;
+		}
+	}
 
-	*out_index = (uint32_t)type;
-	return 0;
+	return -1;  /* not found */
 }
 
 //
