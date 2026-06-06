@@ -81,6 +81,9 @@ rbxread uses `iconv(3)` to convert UTF-16LE strings to UTF-8.
 | 15 | file_path |
 | 19 | analyze_path |
 
+Note: Slots are extracted from the 21-entry offset table at 0x5e. Each offset
+is 2 bytes (little-endian) pointing to a DeviceSQL string in the row data.
+
 ---
 
 ### ANLZ files — PMAI tagged format
@@ -120,8 +123,11 @@ Requires gcc and glibc (iconv included). Tested on Linux x86-64.
 # library summary
 ./rbxread /mnt/usb/PIONEER/rekordbox/export.pdb
 
-# list all tracks
+# list all tracks (table format)
 ./rbxread /mnt/usb/PIONEER/rekordbox/export.pdb tracks
+
+# export all tracks to CSV with full metadata
+./rbxread /mnt/usb/PIONEER/rekordbox/export.pdb tracks --csv > library.csv
 
 # list all playlists
 ./rbxread /mnt/usb/PIONEER/rekordbox/export.pdb playlists
@@ -135,6 +141,9 @@ Requires gcc and glibc (iconv included). Tested on Linux x86-64.
 
 # show session history playlists
 ./rbxread /mnt/usb/PIONEER/rekordbox/export.pdb history
+
+# search tracks by title or artist
+./rbxread /mnt/usb/PIONEER/rekordbox/export.pdb search "Marten Hørger"
 
 # inspect an ANLZ analysis file
 ./rbxread /mnt/usb/PIONEER/rekordbox/export.pdb anlz \

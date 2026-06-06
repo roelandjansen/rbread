@@ -167,9 +167,15 @@ char *pdb_decode_string(const uint8_t *base, uint16_t offset)
 
 	if (enc == PDB_STR_ENC_DOUBLE) {
 		uint16_t len_bytes = u16le(p + 1);
-		const char *src    = (const char *)(p + 3);
-		size_t      inlen  = len_bytes;
-		size_t      outlen = len_bytes * 3 + 1;  /* worst-case UTF-8 */
+		
+		/* Safety: len_bytes must be at least 4 (header size) */
+		if (len_bytes < 4) {
+			return strdup("");
+		}
+		
+		const char *src    = (const char *)(p + 4);  /* Skip 4-byte header */
+		size_t      inlen  = len_bytes - 4;          /* Actual string length */
+		size_t      outlen = (len_bytes - 4) * 3 + 1;  /* worst-case UTF-8 */
 		char       *out    = malloc(outlen);
 		char       *outp   = out;
 
@@ -296,24 +302,23 @@ static int parse_track_row(const uint8_t *r, dyn_array_t *out)
 	}
 	
 	/*
-	 * String slot indices from rekordbox-explorer:
-	 *   Slot 17: title
-	 *   Slot 20: file_path
-	 *   Slot 10: date_added
+	 * String slot indices - ADJUSTED FOR REKORDBOX 6.x
+	 * Standard Deep Symmetry spec doesn't work - this version uses different slots
 	 */
 	
-	/* Title from slot 17 */
-	if (strings[17] && strings[17][0]) {
-		t.title = strdup(strings[17]);
-	} else {
-		t.title = strdup("");
-	}
+	/* Extract fields from string slots */
+	t.title = strdup(strings[17] && strings[17][0] ? strings[17] : "");  /* Slot 17, not 2 */
+	t.artist = strdup(strings[4] && strings[4][0] ? strings[4] : "");
+	t.album = strdup(strings[6] && strings[6][0] ? strings[6] : "");
+	t.comment = strdup(strings[9] && strings[9][0] ? strings[9] : "");
 	
-	/* File path from slot 20, or search if not found */
-	if (strings[20] && strings[20][0] && strings[20][0] == '/') {
+	/* File path - try slot 20 first (common in RB6), fallback to 15, then search */
+	if (strings[20] && strings[20][0] && (strings[20][0] == '/' || strstr(strings[20], "Contents"))) {
 		t.file_path = strdup(strings[20]);
+	} else if (strings[15] && strings[15][0] && (strings[15][0] == '/' || strstr(strings[15], "Contents"))) {
+		t.file_path = strdup(strings[15]);
 	} else {
-		/* Search for /Contents/ path in row data */
+		/* Fallback: search for /Contents/ path in row data */
 		t.file_path = strdup("");
 		for (int off = 0x100; off < 0x500; off++) {
 			if (r[off] == '/' && r[off+1] == 'C' && r[off+2] == 'o' && 
@@ -334,65 +339,51 @@ static int parse_track_row(const uint8_t *r, dyn_array_t *out)
 		}
 	}
 	
-	/* Search for USBANLZ path */
-	t.analyze_path = strdup("");
-	for (int off = 0x80; off < 0x300; off++) {
-		if (r[off] == 'U' && r[off+1] == 'S' && r[off+2] == 'B' && 
-		    r[off+3] == 'A' && r[off+4] == 'N') {
-			/* Found USBANLZ, look for start of path */
-			int start = off;
-			/* Look back for / */
-			for (int back = off - 1; back > off - 20 && back > 0; back--) {
-				if (r[back] == '/') {
-					start = back;
-					break;
+	/* Analyze path - try slots 19, 16, 18 (varies by RB version) */
+	if (strings[19] && strings[19][0] && (strstr(strings[19], "USBANLZ") || strstr(strings[19], "PIONEER"))) {
+		t.analyze_path = strdup(strings[19]);
+	} else if (strings[16] && strings[16][0] && (strstr(strings[16], "USBANLZ") || strstr(strings[16], "PIONEER"))) {
+		t.analyze_path = strdup(strings[16]);
+	} else if (strings[18] && strings[18][0] && (strstr(strings[18], "USBANLZ") || strstr(strings[18], "PIONEER"))) {
+		t.analyze_path = strdup(strings[18]);
+	} else {
+		/* Fallback: search for USBANLZ path */
+		t.analyze_path = strdup("");
+		for (int off = 0x80; off < 0x300; off++) {
+			if (r[off] == 'U' && r[off+1] == 'S' && r[off+2] == 'B' && 
+			    r[off+3] == 'A' && r[off+4] == 'N') {
+				/* Found USBANLZ, look for start of path */
+				int start = off;
+				/* Look back for / */
+				for (int back = off - 1; back > off - 20 && back > 0; back--) {
+					if (r[back] == '/') {
+						start = back;
+						break;
+					}
 				}
-			}
-			int len = 0;
-			while (start + len < 0x400 && r[start + len] >= 0x20 && r[start + len] < 0x7f)
-				len++;
-			
-			/* Check if we need to prepend /PIONEER */
-			int need_prefix = (r[start] != '/' || r[start+1] != 'P');
-			size_t prefix_len = need_prefix ? 8 : 0;  /* "/PIONEER" = 8 chars */
-			
-			free(t.analyze_path);
-			t.analyze_path = malloc(prefix_len + len + 1);
-			if (t.analyze_path) {
-				if (need_prefix) {
-					memcpy(t.analyze_path, "/PIONEER", 8);
+				int len = 0;
+				while (start + len < 0x400 && r[start + len] >= 0x20 && r[start + len] < 0x7f)
+					len++;
+				
+				/* Check if we need to prepend /PIONEER */
+				int need_prefix = (r[start] != '/' || r[start+1] != 'P');
+				size_t prefix_len = need_prefix ? 8 : 0;  /* "/PIONEER" = 8 chars */
+				
+				free(t.analyze_path);
+				t.analyze_path = malloc(prefix_len + len + 1);
+				if (t.analyze_path) {
+					if (need_prefix) {
+						memcpy(t.analyze_path, "/PIONEER", 8);
+					}
+					memcpy(t.analyze_path + prefix_len, r + start, len);
+					t.analyze_path[prefix_len + len] = '\0';
+				} else {
+					t.analyze_path = strdup("");
 				}
-				memcpy(t.analyze_path + prefix_len, r + start, len);
-				t.analyze_path[prefix_len + len] = '\0';
-			} else {
-				t.analyze_path = strdup("");
-			}
-			break;
-		}
-	}
-	
-	/* Extract artist - look for " - " pattern before title in the full filename */
-	t.artist = strdup("");
-	if (t.file_path && t.file_path[0]) {
-		/* Get just the filename from path */
-		char *slash = strrchr(t.file_path, '/');
-		char *fname = slash ? slash + 1 : t.file_path;
-		char *dash = strstr(fname, " - ");
-		if (dash) {
-			size_t artist_len = dash - fname;
-			free(t.artist);
-			t.artist = malloc(artist_len + 1);
-			if (t.artist) {
-				memcpy(t.artist, fname, artist_len);
-				t.artist[artist_len] = '\0';
-			} else {
-				t.artist = strdup("");
+				break;
 			}
 		}
 	}
-	
-	t.album = strdup("");
-	t.comment = strdup("");
 	
 	/* Free temp strings */
 	for (int i = 0; i < 21; i++) {
@@ -550,7 +541,7 @@ static int parse_genre_row(const uint8_t *r, dyn_array_t *arr)
 
 	memset(&g, 0, sizeof g);
 	g.id   = u32le(r + 0x00);
-	g.name = pdb_decode_string(r, u16le(r + 0x04));
+	g.name = pdb_decode_string(r, 4);  /* Fixed: string IS at offset 4, not pointed to */
 
 	if (dyn_push(arr, &g) != 0) {
 		free(g.name);
@@ -565,7 +556,7 @@ static int parse_label_row(const uint8_t *r, dyn_array_t *arr)
 
 	memset(&l, 0, sizeof l);
 	l.id   = u32le(r + 0x00);
-	l.name = pdb_decode_string(r, u16le(r + 0x04));
+	l.name = pdb_decode_string(r, 4);  /* Fixed: string IS at offset 4 */
 
 	if (dyn_push(arr, &l) != 0) {
 		free(l.name);
@@ -580,7 +571,7 @@ static int parse_key_row(const uint8_t *r, dyn_array_t *arr)
 
 	memset(&k, 0, sizeof k);
 	k.id   = u32le(r + 0x00);
-	k.name = pdb_decode_string(r, u16le(r + 0x04));
+	k.name = pdb_decode_string(r, 8);  /* Fixed: string IS at offset 8 (after id + id2) */
 
 	if (dyn_push(arr, &k) != 0) {
 		free(k.name);
@@ -874,6 +865,36 @@ const pdb_artwork_t *pdb_find_artwork(const pdb_db_t *db, uint32_t id)
 	for (size_t i = 0; i < db->num_artworks; i++) {
 		if (db->artworks[i].id == id)
 			return &db->artworks[i];
+	}
+
+	return NULL;
+}
+
+const pdb_genre_t *pdb_find_genre(const pdb_db_t *db, uint32_t id)
+{
+	for (size_t i = 0; i < db->num_genres; i++) {
+		if (db->genres[i].id == id)
+			return &db->genres[i];
+	}
+
+	return NULL;
+}
+
+const pdb_label_t *pdb_find_label(const pdb_db_t *db, uint32_t id)
+{
+	for (size_t i = 0; i < db->num_labels; i++) {
+		if (db->labels[i].id == id)
+			return &db->labels[i];
+	}
+
+	return NULL;
+}
+
+const pdb_key_t *pdb_find_key(const pdb_db_t *db, uint32_t id)
+{
+	for (size_t i = 0; i < db->num_keys; i++) {
+		if (db->keys[i].id == id)
+			return &db->keys[i];
 	}
 
 	return NULL;

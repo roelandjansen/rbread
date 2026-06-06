@@ -302,6 +302,21 @@ const pdb_album_t *pdb_find_album(const pdb_db_t *db, uint32_t id);
 const pdb_artwork_t *pdb_find_artwork(const pdb_db_t *db, uint32_t id);
 
 /*
+ * Look up a genre by ID.
+ */
+const pdb_genre_t *pdb_find_genre(const pdb_db_t *db, uint32_t id);
+
+/*
+ * Look up a label by ID.
+ */
+const pdb_label_t *pdb_find_label(const pdb_db_t *db, uint32_t id);
+
+/*
+ * Look up a key by ID.
+ */
+const pdb_key_t *pdb_find_key(const pdb_db_t *db, uint32_t id);
+
+/*
  * Enumerate all playlists (non-folder nodes) via a callback.
  * Return non-zero from the callback to stop iteration.
  */

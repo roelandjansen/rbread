@@ -146,19 +146,57 @@ static void print_bar(void)
 static void print_track_oneline(const pdb_db_t *db, const pdb_track_t *t)
 {
 	const pdb_artist_t *artist = pdb_find_artist(db, t->artist_id);
+	const pdb_album_t  *album  = pdb_find_album(db, t->album_id);
+	const pdb_genre_t  *genre  = pdb_find_genre(db, t->genre_id);
+	const pdb_label_t  *label  = pdb_find_label(db, t->label_id);
+	const pdb_key_t    *key    = pdb_find_key(db, t->key_id);
 
-	printf("  %5u │ %-40.40s │ %-25.25s │ %3u:%02u │ %6.2f\n",
+	printf("  %5u │ %-40.40s │ %-25.25s │ %-20.20s │ %-15.15s │ %3u:%02u │ %6.2f │ %-15.15s │ %4u │ %-5.5s\n",
 	       t->id,
 	       t->title ? t->title : "(no title)",
 	       artist && artist->name ? artist->name : "",
+	       album && album->name ? album->name : "",
+	       genre && genre->name ? genre->name : "",
 	       t->duration_sec / 60, t->duration_sec % 60,
-	       (float)t->bpm / 100.0f);
+	       (float)t->bpm / 100.0f,
+	       label && label->name ? label->name : "",
+	       t->year,
+	       key && key->name ? key->name : "");
+}
+
+static void print_track_csv(const pdb_db_t *db, const pdb_track_t *t)
+{
+	const pdb_artist_t *artist = pdb_find_artist(db, t->artist_id);
+	const pdb_album_t  *album  = pdb_find_album(db, t->album_id);
+	const pdb_genre_t  *genre  = pdb_find_genre(db, t->genre_id);
+	const pdb_label_t  *label  = pdb_find_label(db, t->label_id);
+	const pdb_key_t    *key    = pdb_find_key(db, t->key_id);
+
+	/* Escape CSV fields: replace " with "" */
+	#define CSV_STR(s) ((s) ? (s) : "")
+	
+	printf("%u,", t->id);
+	printf("\"%s\",", CSV_STR(t->title));
+	printf("\"%s\",", artist && artist->name ? artist->name : "");
+	printf("\"%s\",", album && album->name ? album->name : "");
+	printf("\"%s\",", genre && genre->name ? genre->name : "");
+	printf("\"%s\",", label && label->name ? label->name : "");
+	printf("\"%s\",", key && key->name ? key->name : "");
+	printf("%u:%02u,", t->duration_sec / 60, t->duration_sec % 60);
+	printf("%.2f,", (float)t->bpm / 100.0f);
+	printf("%u,", t->year);
+	printf("%u,", t->rating);
+	printf("%u,", t->bit_rate);
+	printf("\"%s\",", CSV_STR(t->comment));
+	printf("\"%s\"\n", CSV_STR(t->file_path));
+	
+	#undef CSV_STR
 }
 
 static void print_track_header(void)
 {
-	printf("     ID │ %-40s │ %-25s │  Time  │    BPM\n",
-	       "Title", "Artist");
+	printf("     ID │ %-40s │ %-25s │ %-20s │ %-15s │  Time  │    BPM │ %-15s │ Year │ %-5s\n",
+	       "Title", "Artist", "Album", "Genre", "Label", "Key");
 	print_bar();
 }
 
@@ -203,6 +241,16 @@ static void cmd_tracks(const pdb_db_t *db)
 	print_bar();
 }
 
+static void cmd_tracks_csv(const pdb_db_t *db)
+{
+	/* Print CSV header */
+	printf("ID,Title,Artist,Album,Genre,Label,Key,Duration,BPM,Year,Rating,Bitrate,Comment,FilePath\n");
+	
+	/* Print all tracks */
+	for (size_t i = 0; i < db->num_tracks; i++)
+		print_track_csv(db, &db->tracks[i]);
+}
+
 //
 // Subcommand: playlists
 //
@@ -238,6 +286,9 @@ static void cmd_track(const pdb_db_t *db, const rbx_paths_t *paths, uint32_t id)
 
 	const pdb_artist_t  *artist = pdb_find_artist(db, t->artist_id);
 	const pdb_album_t   *album  = pdb_find_album(db, t->album_id);
+	const pdb_genre_t   *genre  = pdb_find_genre(db, t->genre_id);
+	const pdb_label_t   *label  = pdb_find_label(db, t->label_id);
+	const pdb_key_t     *key    = pdb_find_key(db, t->key_id);
 	const pdb_artwork_t *art    = pdb_find_artwork(db, t->artwork_id);
 
 	print_bar();
@@ -246,6 +297,9 @@ static void cmd_track(const pdb_db_t *db, const rbx_paths_t *paths, uint32_t id)
 	printf("  Title         : %s\n", t->title ? t->title : "");
 	printf("  Artist        : %s\n", artist && artist->name ? artist->name : "");
 	printf("  Album         : %s\n", album && album->name ? album->name : "");
+	printf("  Genre         : %s\n", genre && genre->name ? genre->name : "");
+	printf("  Label         : %s\n", label && label->name ? label->name : "");
+	printf("  Key           : %s\n", key && key->name ? key->name : "");
 	printf("  Comment       : %s\n", t->comment ? t->comment : "");
 	printf("  Duration      : %u:%02u\n",
 	       t->duration_sec / 60, t->duration_sec % 60);
@@ -257,6 +311,11 @@ static void cmd_track(const pdb_db_t *db, const rbx_paths_t *paths, uint32_t id)
 	printf("  Rating        : %u/5\n", t->rating);
 	printf("  File path     : %s\n", t->file_path ? t->file_path : "");
 	printf("  Analyze path  : %s\n", t->analyze_path ? t->analyze_path : "");
+	printf("  Artist ID     : %u\n", t->artist_id);
+	printf("  Album ID      : %u\n", t->album_id);
+	printf("  Genre ID      : %u\n", t->genre_id);
+	printf("  Label ID      : %u\n", t->label_id);
+	printf("  Key ID        : %u\n", t->key_id);
 
 	if (art && art->path)
 		printf("  Artwork       : %s\n", art->path);
@@ -815,7 +874,12 @@ int main(int argc, char *argv[])
 	if (!subcmd) {
 		cmd_summary(db, &paths);
 	} else if (strcmp(subcmd, "tracks") == 0) {
-		cmd_tracks(db);
+		/* Check for --csv flag */
+		if (argc > 3 && strcmp(argv[3], "--csv") == 0) {
+			cmd_tracks_csv(db);
+		} else {
+			cmd_tracks(db);
+		}
 	} else if (strcmp(subcmd, "playlists") == 0) {
 		cmd_playlists(db);
 	} else if (strcmp(subcmd, "playlist") == 0) {
