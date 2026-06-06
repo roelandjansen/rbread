@@ -143,6 +143,66 @@ static void print_bar(void)
 	printf("-------------------------------------------------------------------------------------------------------------------\n");
 }
 
+/*
+ * Return the display column width of a UTF-8 string.
+ * Each codepoint counts as one column regardless of byte length.
+ * Truncates at max_cols columns and returns the byte length up to
+ * that point via *out_bytes (may be NULL).
+ */
+static int utf8_col_width(const char *s, int max_cols, int *out_bytes)
+{
+	int cols  = 0;
+	int bytes = 0;
+
+	while (*s && cols < max_cols) {
+		unsigned char c = (unsigned char)*s;
+		int seq;
+
+		if      (c < 0x80)                seq = 1;
+		else if ((c & 0xE0) == 0xC0)      seq = 2;
+		else if ((c & 0xF0) == 0xE0)      seq = 3;
+		else if ((c & 0xF8) == 0xF0)      seq = 4;
+		else                               seq = 1; /* invalid byte, step 1 */
+
+		/* verify continuation bytes are present */
+		for (int i = 1; i < seq; i++) {
+			if ((s[i] & 0xC0) != 0x80) {
+				seq = 1;
+				break;
+			}
+		}
+
+		cols++;
+		bytes += seq;
+		s     += seq;
+	}
+
+	if (out_bytes)
+		*out_bytes = bytes;
+
+	return cols;
+}
+
+/*
+ * Print a UTF-8 string left-aligned in a field of exactly width columns,
+ * truncating if longer, padding with spaces if shorter.
+ */
+static void print_utf8_col(const char *s, int width)
+{
+	if (!s)
+		s = "";
+
+	int byte_len;
+	int cols = utf8_col_width(s, width, &byte_len);
+
+	/* write at most byte_len bytes */
+	fwrite(s, 1, (size_t)byte_len, stdout);
+
+	/* pad to fill the column */
+	for (int i = cols; i < width; i++)
+		putchar(' ');
+}
+
 static void print_track_oneline(const pdb_db_t *db, const pdb_track_t *t)
 {
 	const pdb_artist_t *artist = pdb_find_artist(db, t->artist_id);
@@ -151,17 +211,21 @@ static void print_track_oneline(const pdb_db_t *db, const pdb_track_t *t)
 	const pdb_label_t  *label  = pdb_find_label(db, t->label_id);
 	const pdb_key_t    *key    = pdb_find_key(db, t->key_id);
 
-	printf("  %5u | %-40.40s | %-25.25s | %-20.20s | %-15.15s | %3u:%02u | %6.2f | %-15.15s | %4u | %-5.5s\n",
-	       t->id,
-	       t->title ? t->title : "(no title)",
-	       artist && artist->name ? artist->name : "",
-	       album && album->name ? album->name : "",
-	       genre && genre->name ? genre->name : "",
+	printf("  %5u | ", t->id);
+	print_utf8_col(t->title ? t->title : "(no title)",                   40);
+	printf(" | ");
+	print_utf8_col(artist && artist->name ? artist->name : "",           25);
+	printf(" | ");
+	print_utf8_col(album && album->name ? album->name : "",              20);
+	printf(" | ");
+	print_utf8_col(genre && genre->name ? genre->name : "",              15);
+	printf(" | %3u:%02u | %6.2f | ",
 	       t->duration_sec / 60, t->duration_sec % 60,
-	       (float)t->bpm / 100.0f,
-	       label && label->name ? label->name : "",
-	       t->year,
-	       key && key->name ? key->name : "");
+	       (float)t->bpm / 100.0f);
+	print_utf8_col(label && label->name ? label->name : "",              15);
+	printf(" | %4u | ", t->year);
+	print_utf8_col(key && key->name ? key->name : "",                     5);
+	putchar('\n');
 }
 
 static void print_track_csv(const pdb_db_t *db, const pdb_track_t *t)
