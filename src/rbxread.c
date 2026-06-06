@@ -1,15 +1,27 @@
 /*
  * rbxread.c — read-only Pioneer rekordbox USB library inspector
  *
+ * Takes the root of a rekordbox USB export and auto-discovers the
+ * PIONEER/rekordbox/export.pdb database and PIONEER/USBANLZ/ analysis files.
+ *
  * Usage:
- *   rbxread <export.pdb>              dump full library summary
- *   rbxread <export.pdb> playlists    list all playlists
- *   rbxread <export.pdb> tracks       list all tracks
- *   rbxread <export.pdb> playlist <name-or-id>   list tracks in playlist
- *   rbxread <export.pdb> track <id>   show single track details
- *   rbxread <export.pdb> history      list history playlists
- *   rbxread <export.pdb> anlz <anlz.dat>   dump ANLZ analysis file
+ *   rbxread <usb-root>                       dump library summary
+ *   rbxread <usb-root> tracks                list all tracks with cues/BPM
+ *   rbxread <usb-root> playlists             list all playlists
+ *   rbxread <usb-root> playlist <name|id>    show playlist contents
+ *   rbxread <usb-root> track <id>            show track details + ANLZ
+ *   rbxread <usb-root> history               list history playlists
+ *   rbxread <usb-root> search <term>         search tracks by title/artist
+ *
+ * Debug mode (raw inspection):
+ *   rbxread --debug pdb <path>               dump raw PDB file
+ *   rbxread --debug anlz <path>              dump raw ANLZ file
+ *
+ * Example:
+ *   rbxread /run/media/roeland/MIXXX/
  */
+
+#define _GNU_SOURCE  /* strcasestr */
 
 #include "pdb.h"
 #include "anlz.h"
@@ -17,6 +29,110 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <strings.h>
+
+//
+// Path construction
+//
+
+#define PATH_MAX_LEN  8192
+
+typedef struct {
+	char root[PATH_MAX_LEN];
+	char pdb_path[PATH_MAX_LEN];
+	char anlz_root[PATH_MAX_LEN];
+} rbx_paths_t;
+
+static int path_exists(const char *path)
+{
+	struct stat st;
+	return stat(path, &st) == 0;
+}
+
+static int discover_paths(const char *root, rbx_paths_t *paths)
+{
+	size_t rootlen = strlen(root);
+
+	/* longest suffix is "/Contents/Pioneer/rekordbox/export.pdb" = 38 chars */
+	if (rootlen == 0 || rootlen > PATH_MAX_LEN - 64)
+		return -1;
+
+	memcpy(paths->root, root, rootlen + 1);
+
+	/* strip trailing slash */
+	if (paths->root[rootlen - 1] == '/')
+		paths->root[--rootlen] = '\0';
+
+	/* try common PDB locations */
+	const char *pdb_candidates[] = {
+		"/PIONEER/rekordbox/export.pdb",
+		"/Contents/Pioneer/rekordbox/export.pdb",
+		"/PIONEER/USBEXPORT/export.pdb",
+		NULL
+	};
+
+	paths->pdb_path[0] = '\0';
+	for (const char **p = pdb_candidates; *p; p++) {
+		size_t slen = strlen(*p);
+		memcpy(paths->pdb_path, paths->root, rootlen);
+		memcpy(paths->pdb_path + rootlen, *p, slen + 1);
+		if (path_exists(paths->pdb_path))
+			break;
+		paths->pdb_path[0] = '\0';
+	}
+
+	if (paths->pdb_path[0] == '\0') {
+		fprintf(stderr, "error: cannot find export.pdb under '%s'\n", root);
+		fprintf(stderr, "       expected: PIONEER/rekordbox/export.pdb\n");
+		return -1;
+	}
+
+	/* derive ANLZ root from PDB location */
+	const char *anlz_candidates[] = {
+		"/PIONEER/USBANLZ",
+		"/Contents/Pioneer/USBANLZ",
+		NULL
+	};
+
+	paths->anlz_root[0] = '\0';
+	for (const char **p = anlz_candidates; *p; p++) {
+		size_t slen = strlen(*p);
+		memcpy(paths->anlz_root, paths->root, rootlen);
+		memcpy(paths->anlz_root + rootlen, *p, slen + 1);
+		if (path_exists(paths->anlz_root))
+			break;
+		paths->anlz_root[0] = '\0';
+	}
+
+	return 0;
+}
+
+/*
+ * Convert an analyze_path from the database (e.g., "/PIONEER/USBANLZ/P016/...")
+ * to a full filesystem path under the USB root.
+ */
+static void build_anlz_path(const rbx_paths_t *paths, const char *analyze_path,
+                            char *out, size_t outlen)
+{
+	out[0] = '\0';
+
+	if (!analyze_path || analyze_path[0] == '\0')
+		return;
+
+	snprintf(out, outlen, "%s%s", paths->root, analyze_path);
+
+	/* also try with .DAT and .EXT if file doesn't exist */
+	if (!path_exists(out)) {
+		size_t len = strlen(out);
+		if (len + 4 < outlen) {
+			strcpy(out + len, ".DAT");
+			if (!path_exists(out))
+				out[len] = '\0';
+		}
+	}
+}
 
 //
 // Display helpers
@@ -24,28 +140,39 @@
 
 static void print_bar(void)
 {
-	printf("────────────────────────────────────────────────────────────────\n");
+	printf("────────────────────────────────────────────────────────────────────────────────\n");
 }
 
-static void print_track(const pdb_db_t *db, const pdb_track_t *t)
+static void print_track_oneline(const pdb_db_t *db, const pdb_track_t *t)
 {
 	const pdb_artist_t *artist = pdb_find_artist(db, t->artist_id);
-	const pdb_album_t  *album  = pdb_find_album(db, t->album_id);
 
-	printf("  [%5u]  %-40s  %s / %s\n",
+	printf("  %5u │ %-40.40s │ %-25.25s │ %3u:%02u │ %6.2f\n",
 	       t->id,
-	       t->title  ? t->title  : "(no title)",
-	       artist && artist->name ? artist->name : "(no artist)",
-	       album  && album->name  ? album->name  : "(no album)");
+	       t->title ? t->title : "(no title)",
+	       artist && artist->name ? artist->name : "",
+	       t->duration_sec / 60, t->duration_sec % 60,
+	       (float)t->bpm / 100.0f);
+}
+
+static void print_track_header(void)
+{
+	printf("     ID │ %-40s │ %-25s │  Time  │    BPM\n",
+	       "Title", "Artist");
+	print_bar();
 }
 
 //
-// Subcommand: full summary
+// Subcommand: summary
 //
 
-static void cmd_summary(const pdb_db_t *db)
+static void cmd_summary(const pdb_db_t *db, const rbx_paths_t *paths)
 {
-	printf("rekordbox library summary\n");
+	printf("rekordbox library: %s\n", paths->root);
+	print_bar();
+	printf("  Database         : %s\n", paths->pdb_path);
+	printf("  Analysis files   : %s\n",
+	       paths->anlz_root[0] ? paths->anlz_root : "(not found)");
 	print_bar();
 	printf("  Tracks           : %zu\n", db->num_tracks);
 	printf("  Artists          : %zu\n", db->num_artists);
@@ -54,53 +181,53 @@ static void cmd_summary(const pdb_db_t *db)
 	printf("  Labels           : %zu\n", db->num_labels);
 	printf("  Keys             : %zu\n", db->num_keys);
 	printf("  Artworks         : %zu\n", db->num_artworks);
-	printf("  Playlist nodes   : %zu\n", db->num_playlist_nodes);
+	printf("  Playlists        : %zu\n", db->num_playlist_nodes);
 	printf("  Playlist entries : %zu\n", db->num_playlist_entries);
 	printf("  History entries  : %zu\n", db->num_history_entries);
 	print_bar();
 }
 
 //
-// Subcommand: list playlists
-//
-
-static int print_playlist_node(const pdb_playlist_node_t *node, void *userdata)
-{
-	(void)userdata;
-	printf("  [%5u]  parent=%-5u  %s\n",
-	       node->id, node->parent_id,
-	       node->name ? node->name : "(unnamed)");
-	return 0;
-}
-
-static void cmd_playlists(const pdb_db_t *db)
-{
-	printf("Playlists\n");
-	print_bar();
-	pdb_walk_playlists(db, print_playlist_node, NULL);
-	print_bar();
-}
-
-//
-// Subcommand: list all tracks
+// Subcommand: tracks
 //
 
 static void cmd_tracks(const pdb_db_t *db)
 {
-	printf("Tracks\n");
+	printf("All tracks (%zu)\n", db->num_tracks);
 	print_bar();
+	print_track_header();
 
 	for (size_t i = 0; i < db->num_tracks; i++)
-		print_track(db, &db->tracks[i]);
+		print_track_oneline(db, &db->tracks[i]);
 
 	print_bar();
 }
 
 //
-// Subcommand: show single track
+// Subcommand: playlists
 //
 
-static void cmd_track(const pdb_db_t *db, uint32_t id)
+static void cmd_playlists(const pdb_db_t *db)
+{
+	printf("Playlists (%zu nodes)\n", db->num_playlist_nodes);
+	print_bar();
+
+	for (size_t i = 0; i < db->num_playlist_nodes; i++) {
+		const pdb_playlist_node_t *node = &db->playlist_nodes[i];
+		const char *type = node->is_folder ? "[folder]" : "[list]  ";
+		printf("  %s %5u │ parent %-5u │ %s\n",
+		       type, node->id, node->parent_id,
+		       node->name ? node->name : "(unnamed)");
+	}
+
+	print_bar();
+}
+
+//
+// Subcommand: single track with ANLZ
+//
+
+static void cmd_track(const pdb_db_t *db, const rbx_paths_t *paths, uint32_t id)
 {
 	const pdb_track_t *t = pdb_find_track(db, id);
 
@@ -114,50 +241,102 @@ static void cmd_track(const pdb_db_t *db, uint32_t id)
 	const pdb_artwork_t *art    = pdb_find_artwork(db, t->artwork_id);
 
 	print_bar();
-	printf("  Track ID      : %u\n",    t->id);
-	printf("  Title         : %s\n",    t->title  ? t->title  : "");
-	printf("  Artist        : %s\n",    artist && artist->name ? artist->name : "");
-	printf("  Album         : %s\n",    album  && album->name  ? album->name  : "");
-	printf("  Comment       : %s\n",    t->comment ? t->comment : "");
+	printf("Track %u\n", t->id);
+	print_bar();
+	printf("  Title         : %s\n", t->title ? t->title : "");
+	printf("  Artist        : %s\n", artist && artist->name ? artist->name : "");
+	printf("  Album         : %s\n", album && album->name ? album->name : "");
+	printf("  Comment       : %s\n", t->comment ? t->comment : "");
 	printf("  Duration      : %u:%02u\n",
 	       t->duration_sec / 60, t->duration_sec % 60);
-	printf("  BPM           : %.2f\n",  (float)t->bpm / 100.0f);
+	printf("  BPM           : %.2f\n", (float)t->bpm / 100.0f);
 	printf("  Sample rate   : %u Hz\n", t->sample_rate);
 	printf("  Bit rate      : %u kbps\n", t->bit_rate);
-	printf("  Format        : %s\n",    pdb_file_type_str(t->file_type));
-	printf("  Year          : %u\n",    t->year);
-	printf("  Rating        : %u/5\n",  t->rating);
-	printf("  File path     : %s\n",    t->file_path    ? t->file_path    : "");
-	printf("  Analyze path  : %s\n",    t->analyze_path ? t->analyze_path : "");
+	printf("  Format        : %s\n", pdb_file_type_str(t->file_type));
+	printf("  Year          : %u\n", t->year);
+	printf("  Rating        : %u/5\n", t->rating);
+	printf("  File path     : %s\n", t->file_path ? t->file_path : "");
+	printf("  Analyze path  : %s\n", t->analyze_path ? t->analyze_path : "");
 
 	if (art && art->path)
-		printf("  Artwork path  : %s\n", art->path);
+		printf("  Artwork       : %s\n", art->path);
+
+	/* load ANLZ if available */
+	if (t->analyze_path && t->analyze_path[0]) {
+		char anlz_path[PATH_MAX_LEN];
+		build_anlz_path(paths, t->analyze_path, anlz_path, sizeof anlz_path);
+
+		anlz_file_t *anlz = anlz_open(anlz_path);
+
+		if (anlz) {
+			print_bar();
+			printf("Analysis data\n");
+			print_bar();
+
+			if (anlz->num_beats > 0) {
+				printf("  Beat grid     : %u beats\n", anlz->num_beats);
+				printf("  First beat    : %u ms (%.2f BPM)\n",
+				       anlz->beats[0].time_ms,
+				       (float)anlz->beats[0].tempo_bpm100 / 100.0f);
+			}
+
+			if (anlz->num_cues > 0) {
+				printf("  Cue points    : %u\n", anlz->num_cues);
+
+				for (uint32_t i = 0; i < anlz->num_cues; i++) {
+					const anlz_cue_t *c = &anlz->cues[i];
+					const char *type = (c->type == ANLZ_CUE_HOT) ? "HOT" : "MEM";
+					char slot = c->hot_cue ? ('A' + c->hot_cue - 1) : '-';
+
+					printf("    [%s %c] %7u ms", type, slot, c->time_ms);
+
+					if (c->loop_time_ms != 0xffffffff)
+						printf(" -> %u ms (loop)", c->loop_time_ms);
+
+					if (c->color_r || c->color_g || c->color_b)
+						printf(" rgb(%u,%u,%u)",
+						       c->color_r, c->color_g, c->color_b);
+
+					if (c->comment && c->comment[0])
+						printf(" \"%s\"", c->comment);
+
+					printf("\n");
+				}
+			}
+
+			if (anlz->waveform_preview)
+				printf("  Waveform      : present\n");
+
+			anlz_free(anlz);
+		}
+	}
 
 	print_bar();
 }
 
 //
-// Subcommand: show tracks in a playlist
+// Subcommand: playlist contents
 //
 
 typedef struct {
-	const pdb_db_t *db;
-	uint32_t        n;
-} playlist_track_ctx_t;
+	const pdb_db_t    *db;
+	const rbx_paths_t *paths;
+	uint32_t           n;
+} playlist_ctx_t;
 
 static int print_playlist_track(const pdb_track_t *t, uint32_t idx, void *userdata)
 {
-	playlist_track_ctx_t *ctx = (playlist_track_ctx_t *)userdata;
+	playlist_ctx_t *ctx = (playlist_ctx_t *)userdata;
+	(void)idx;
 
-	printf("  %3u. ", idx);
-	print_track(ctx->db, t);
+	print_track_oneline(ctx->db, t);
 	ctx->n++;
 	return 0;
 }
 
-static void cmd_playlist(const pdb_db_t *db, const char *name_or_id)
+static void cmd_playlist(const pdb_db_t *db, const rbx_paths_t *paths,
+                         const char *name_or_id)
 {
-	/* find playlist node by name or id */
 	uint32_t target_id = 0;
 	int      found     = 0;
 	char    *endptr;
@@ -176,7 +355,7 @@ static void cmd_playlist(const pdb_db_t *db, const char *name_or_id)
 			break;
 		}
 
-		if (n->name && strcmp(n->name, name_or_id) == 0) {
+		if (n->name && strcasecmp(n->name, name_or_id) == 0) {
 			target_id = n->id;
 			found     = 1;
 			printf("Playlist [%u]: %s\n", n->id, n->name);
@@ -190,19 +369,22 @@ static void cmd_playlist(const pdb_db_t *db, const char *name_or_id)
 	}
 
 	print_bar();
-	playlist_track_ctx_t ctx = { db, 0 };
+	print_track_header();
+
+	playlist_ctx_t ctx = { db, paths, 0 };
 	pdb_walk_playlist_tracks(db, target_id, print_playlist_track, &ctx);
+
 	print_bar();
-	printf("  %u track(s)\n", ctx.n);
+	printf("%u track(s)\n", ctx.n);
 }
 
 //
-// Subcommand: history playlists
+// Subcommand: history
 //
 
 static void cmd_history(const pdb_db_t *db)
 {
-	printf("History playlists\n");
+	printf("History playlists (%zu)\n", db->num_history_playlists);
 	print_bar();
 
 	for (size_t i = 0; i < db->num_history_playlists; i++) {
@@ -214,7 +396,7 @@ static void cmd_history(const pdb_db_t *db)
 				count++;
 		}
 
-		printf("  [%5u]  %-30s  %u track(s)\n",
+		printf("  %5u │ %-35s │ %u tracks\n",
 		       hp->id,
 		       hp->name ? hp->name : "(unnamed)",
 		       count);
@@ -224,55 +406,370 @@ static void cmd_history(const pdb_db_t *db)
 }
 
 //
-// Subcommand: dump ANLZ file
+// Subcommand: search
 //
 
-static void cmd_anlz(const char *anlz_path)
+static void cmd_search(const pdb_db_t *db, const char *term)
 {
-	anlz_file_t *anlz = anlz_open(anlz_path);
+	printf("Search: \"%s\"\n", term);
+	print_bar();
+	print_track_header();
+
+	size_t found = 0;
+
+	for (size_t i = 0; i < db->num_tracks; i++) {
+		const pdb_track_t  *t      = &db->tracks[i];
+		const pdb_artist_t *artist = pdb_find_artist(db, t->artist_id);
+
+		int match = 0;
+
+		if (t->title && strcasestr(t->title, term))
+			match = 1;
+		if (artist && artist->name && strcasestr(artist->name, term))
+			match = 1;
+
+		if (match) {
+			print_track_oneline(db, t);
+			found++;
+		}
+	}
+
+	print_bar();
+	printf("%zu result(s)\n", found);
+}
+
+//
+// Debug mode: raw PDB dump
+//
+
+static void debug_pdb(const char *path)
+{
+	pdb_db_t *db = pdb_open(path);
+
+	if (!db) {
+		fprintf(stderr, "error: failed to open PDB '%s'\n", path);
+		return;
+	}
+
+	printf("DEBUG: PDB file %s\n", path);
+	print_bar();
+	printf("Page size      : %u\n", db->page_size);
+	printf("Tables         : %u\n", db->num_tables);
+	print_bar();
+	printf("Tracks         : %zu\n", db->num_tracks);
+	printf("Artists        : %zu\n", db->num_artists);
+	printf("Albums         : %zu\n", db->num_albums);
+	printf("Genres         : %zu\n", db->num_genres);
+	printf("Labels         : %zu\n", db->num_labels);
+	printf("Keys           : %zu\n", db->num_keys);
+	printf("Colors         : %zu\n", db->num_colors);
+	printf("Artworks       : %zu\n", db->num_artworks);
+	printf("Playlist nodes : %zu\n", db->num_playlist_nodes);
+	printf("Playlist ent.  : %zu\n", db->num_playlist_entries);
+	printf("History pl.    : %zu\n", db->num_history_playlists);
+	printf("History ent.   : %zu\n", db->num_history_entries);
+	print_bar();
+
+	/* dump raw page info for tracks table */
+	printf("\nFile header raw bytes (first 64):\n  ");
+	const uint8_t *fdata = db->data;
+	uint32_t page_size = db->page_size;
+	for (int i = 0; i < 64; i++) {
+		printf("%02x ", fdata[i]);
+		if ((i + 1) % 16 == 0) printf("\n  ");
+	}
+	printf("\n");
+	
+	printf("\nTable pointers (raw):\n");
+	const uint8_t *tbl_base = fdata + 32;  /* sizeof(pdb_file_header_t) = 32 */
+	
+	for (uint32_t i = 0; i < db->num_tables && i < 20; i++) {
+		const uint8_t *tp = tbl_base + i * 8;  /* 8 bytes per entry */
+		uint32_t last_pg    = tp[0] | (tp[1] << 8) | (tp[2] << 16) | (tp[3] << 24);
+		uint32_t first_pg   = tp[4] | (tp[5] << 8) | (tp[6] << 16) | (tp[7] << 24);
+		
+		const char *name = "?";
+		switch (i) {  /* table index = table type */
+			case 0: name = "TRACKS"; break;
+			case 1: name = "GENRES"; break;
+			case 2: name = "ARTISTS"; break;
+			case 3: name = "ALBUMS"; break;
+			case 4: name = "LABELS"; break;
+			case 5: name = "KEYS"; break;
+			case 6: name = "COLORS"; break;
+			case 7: name = "PLAYLIST_TREE"; break;
+			case 8: name = "PLAYLIST_ENTRY"; break;
+			case 11: name = "HISTORY_PL"; break;
+			case 12: name = "HISTORY_ENT"; break;
+			case 13: name = "ARTWORK"; break;
+			case 16: name = "COLUMNS"; break;
+		}
+		
+		printf("  [%2u] %-15s first=%u last=%u\n", i, name, first_pg, last_pg);
+	}
+	
+	printf("\nRaw page dump (tracks table, first data page):\n");
+	
+	/* table pointers: 8 bytes each = {last_page, first_page}, tracks = index 0 */
+	const uint8_t *tbl_ptr = fdata + 0x20 + 0 * 8;
+	uint32_t first_page = tbl_ptr[4] | (tbl_ptr[5] << 8) | 
+	                      (tbl_ptr[6] << 16) | (tbl_ptr[7] << 24);
+	
+	printf("  tracks table first_page index: %u\n", first_page);
+	
+	/* Trace the full page chain */
+	printf("\n  Track page chain:\n");
+	uint32_t pg = first_page;
+	int count = 0;
+	while (pg && pg != 0xffffffff && count < 100) {
+		if ((size_t)pg * page_size >= db->data_len) {
+			printf("    page %u: OUT OF RANGE\n", pg);
+			break;
+		}
+		const uint8_t *p = fdata + pg * page_size;
+		uint32_t next = p[12] | (p[13] << 8) | (p[14] << 16) | (p[15] << 24);
+		uint32_t type = p[8] | (p[9] << 8) | (p[10] << 16) | (p[11] << 24);
+		uint8_t  flags = p[0x19];
+		uint16_t nrows = p[page_size - 2] | (p[page_size - 1] << 8);
+		printf("    page %u: type=%u flags=0x%02x nrows=%u next=%u\n",
+		       pg, type, flags, nrows, next);
+		pg = next;
+		count++;
+	}
+	
+	/* Dump page 2 row data specifically */
+	printf("\n  Page 2 detailed:\n");
+	const uint8_t *pg2 = fdata + 2 * page_size;
+	uint16_t pg2_nrows = pg2[page_size - 2] | (pg2[page_size - 1] << 8);
+	printf("    nrows from index: %u\n", pg2_nrows);
+	printf("    last 16 bytes: ");
+	for (int i = 16; i > 0; i--)
+		printf("%02x ", pg2[page_size - i]);
+	printf("\n");
+	
+	/* Get row 0 offset using our formula */
+	if (pg2_nrows > 0) {
+		/* row offsets: page_size - 4 - (nrows - 1 - i) * 2 */
+		size_t slot0 = page_size - 4 - (pg2_nrows - 1) * 2;
+		uint16_t row0_off = pg2[slot0] | (pg2[slot0 + 1] << 8);
+		printf("    row0 slot at offset %zu: 0x%04x\n", slot0, row0_off);
+		
+		/* Dump from page header end (0x28) to see structure */
+		printf("    data from 0x28 (after header):\n      ");
+		for (int i = 0; i < 128; i++) {
+			printf("%02x ", pg2[0x28 + i]);
+			if ((i + 1) % 32 == 0) printf("\n      ");
+		}
+		printf("\n");
+		
+		/* Also dump what's at row0_off */
+		if (row0_off > 0x28 && row0_off < page_size - 50) {
+			printf("    row0 data at 0x%04x:\n      ", row0_off);
+			for (int i = 0; i < 128; i++) {
+				printf("%02x ", pg2[row0_off + i]);
+				if ((i + 1) % 32 == 0) printf("\n      ");
+			}
+			printf("\n      ASCII: ");
+			for (int i = 0; i < 128; i++) {
+				uint8_t c = pg2[row0_off + i];
+				printf("%c", (c >= 32 && c < 127) ? c : '.');
+			}
+			printf("\n");
+		}
+	}
+	
+	if (first_page > 0 && (size_t)first_page * page_size < db->data_len) {
+		const uint8_t *page = fdata + first_page * page_size;
+		
+		printf("  page header bytes:\n    ");
+		for (int i = 0; i < 40; i++)
+			printf("%02x ", page[i]);
+		printf("\n");
+		
+		/* parse page header manually */
+		uint32_t page_idx = page[4] | (page[5] << 8) | (page[6] << 16) | (page[7] << 24);
+		uint32_t tbl_type = page[8] | (page[9] << 8) | (page[10] << 16) | (page[11] << 24);
+		uint32_t next_pg  = page[12] | (page[13] << 8) | (page[14] << 16) | (page[15] << 24);
+		uint8_t  num_rows_small = page[0x18];
+		uint8_t  page_flags = page[0x19];
+		uint16_t num_rows_large = page[0x1e] | (page[0x1f] << 8);
+		
+		printf("  page_idx=%u tbl_type=%u next_pg=%u\n", page_idx, tbl_type, next_pg);
+		printf("  num_rows_small=%u page_flags=0x%02x num_rows_large=%u\n",
+		       num_rows_small, page_flags, num_rows_large);
+		
+		/* row index at end of page */
+		printf("  last 32 bytes of page (row index area):\n    ");
+		for (int i = 32; i > 0; i--)
+			printf("%02x ", page[page_size - i]);
+		printf("\n");
+		
+		/* dump last 16 bytes as uint16_t values */
+		printf("  as uint16_t (from end): ");
+		for (int i = 1; i <= 8; i++) {
+			uint16_t v = page[page_size - i*2] | (page[page_size - i*2 + 1] << 8);
+			printf("[-%d]=0x%04x ", i, v);
+		}
+		printf("\n");
+		
+		/* try different interpretations */
+		uint16_t last1 = page[page_size - 2] | (page[page_size - 1] << 8);
+		uint16_t last2 = page[page_size - 4] | (page[page_size - 3] << 8);
+		uint16_t last3 = page[page_size - 6] | (page[page_size - 5] << 8);
+		uint16_t last4 = page[page_size - 8] | (page[page_size - 7] << 8);
+		
+		printf("  interpretation A: presence=0x%04x row0_off=0x%04x row1_off=0x%04x\n",
+		       last1, last2, last3);
+		printf("  interpretation B: row_count=%u row0_off=0x%04x\n",
+		       last1, last4);
+		
+		/* try offset 0x0268 */
+		if (last4 > 0x28 && last4 < page_size - 100) {
+			printf("  data at offset 0x%04x:\n    ", last4);
+			for (int i = 0; i < 80; i++)
+				printf("%02x ", page[last4 + i]);
+			printf("\n    as ASCII: ");
+			for (int i = 0; i < 80; i++) {
+				uint8_t c = page[last4 + i];
+				printf("%c", (c >= 32 && c < 127) ? c : '.');
+			}
+			printf("\n");
+		}
+	} else {
+		printf("  ERROR: first_page=%u out of range (data_len=%zu, page_size=%u)\n",
+		       first_page, db->data_len, page_size);
+	}
+	
+	/* dump parsed artists */
+	printf("\nParsed artists (%zu):\n", db->num_artists);
+	for (size_t i = 0; i < db->num_artists && i < 20; i++) {
+		const pdb_artist_t *a = &db->artists[i];
+		printf("  [%zu] id=%u name=\"%s\"\n", i, a->id, a->name ? a->name : "(null)");
+	}
+	
+	/* dump first few tracks with all fields */
+	printf("\nFirst 5 tracks (parsed):\n");
+	for (size_t i = 0; i < db->num_tracks && i < 5; i++) {
+		const pdb_track_t *t = &db->tracks[i];
+		print_bar();
+		printf("Track[%zu]\n", i);
+		printf("  id            = %u\n", t->id);
+		printf("  title         = %s\n", t->title ? t->title : "(null)");
+		printf("  artist        = %s\n", t->artist ? t->artist : "(null)");
+		printf("  album         = %s\n", t->album ? t->album : "(null)");
+		printf("  comment       = %s\n", t->comment ? t->comment : "(null)");
+		printf("  file_path     = %s\n", t->file_path ? t->file_path : "(null)");
+		printf("  analyze_path  = %s\n", t->analyze_path ? t->analyze_path : "(null)");
+		printf("  artist_id     = %u\n", t->artist_id);
+		printf("  album_id      = %u\n", t->album_id);
+		printf("  genre_id      = %u\n", t->genre_id);
+		printf("  label_id      = %u\n", t->label_id);
+		printf("  key_id        = %u\n", t->key_id);
+		printf("  color_id      = %u\n", t->color_id);
+		printf("  artwork_id    = %u\n", t->artwork_id);
+		printf("  sample_rate   = %u\n", t->sample_rate);
+		printf("  duration_sec  = %u\n", t->duration_sec);
+		printf("  bit_rate      = %u\n", t->bit_rate);
+		printf("  bpm           = %u (%.2f)\n", t->bpm, (float)t->bpm / 100.0f);
+		printf("  year          = %u\n", t->year);
+		printf("  rating        = %u\n", t->rating);
+		printf("  file_type     = %u (%s)\n", t->file_type, pdb_file_type_str(t->file_type));
+	}
+
+	pdb_free(db);
+}
+
+//
+// Debug mode: raw ANLZ dump
+//
+
+static void debug_anlz(const char *path)
+{
+	anlz_file_t *anlz = anlz_open(path);
 
 	if (!anlz)
 		return;
 
+	printf("DEBUG: ANLZ file %s\n", path);
 	print_bar();
-	printf("ANLZ: %s\n", anlz_path);
-
-	if (anlz->track_path)
-		printf("  Track path : %s\n", anlz->track_path);
-
-	printf("  Beats      : %u\n", anlz->num_beats);
+	printf("File size      : %zu bytes\n", anlz->data_len);
+	printf("Track path     : %s\n", anlz->track_path ? anlz->track_path : "(null)");
+	printf("Beat grid      : %u entries\n", anlz->num_beats);
+	printf("Cue points     : %u entries\n", anlz->num_cues);
+	printf("Waveform       : %s\n", anlz->waveform_preview ? "present" : "absent");
+	print_bar();
 
 	if (anlz->num_beats > 0) {
-		printf("  First beat : %u ms  (BPM %.2f)\n",
-		       anlz->beats[0].time_ms,
-		       (float)anlz->beats[0].tempo_bpm100 / 100.0f);
-		printf("  Last beat  : %u ms\n",
-		       anlz->beats[anlz->num_beats - 1].time_ms);
+		printf("\nBeat grid (first 20 / last 5):\n");
+		for (uint32_t i = 0; i < anlz->num_beats && i < 20; i++) {
+			const anlz_beat_t *b = &anlz->beats[i];
+			printf("  [%4u] bar_pos=%u  bpm=%.2f  time=%u ms\n",
+			       i, b->beat_within_bar,
+			       (float)b->tempo_bpm100 / 100.0f,
+			       b->time_ms);
+		}
+		if (anlz->num_beats > 25) {
+			printf("  ...\n");
+			for (uint32_t i = anlz->num_beats - 5; i < anlz->num_beats; i++) {
+				const anlz_beat_t *b = &anlz->beats[i];
+				printf("  [%4u] bar_pos=%u  bpm=%.2f  time=%u ms\n",
+				       i, b->beat_within_bar,
+				       (float)b->tempo_bpm100 / 100.0f,
+				       b->time_ms);
+			}
+		}
 	}
 
-	printf("  Cue points : %u\n", anlz->num_cues);
-
-	for (uint32_t i = 0; i < anlz->num_cues; i++) {
-		const anlz_cue_t *c = &anlz->cues[i];
-		const char *type    = (c->type == ANLZ_CUE_HOT) ? "HOT" : "MEM";
-		char        slot    = c->hot_cue ? ('A' + c->hot_cue - 1) : '-';
-
-		printf("    [%s %c]  %7u ms", type, slot, c->time_ms);
-
-		if (c->loop_time_ms != 0xffffffff)
-			printf("  →  %7u ms (loop)", c->loop_time_ms);
-
-		if (c->comment && c->comment[0])
-			printf("  \"%s\"", c->comment);
-
-		printf("\n");
+	if (anlz->num_cues > 0) {
+		printf("\nCue points:\n");
+		for (uint32_t i = 0; i < anlz->num_cues; i++) {
+			const anlz_cue_t *c = &anlz->cues[i];
+			printf("  [%u] hot=%u type=%u time=%u loop=%u rgb=(%u,%u,%u)",
+			       i, c->hot_cue, c->type, c->time_ms, c->loop_time_ms,
+			       c->color_r, c->color_g, c->color_b);
+			if (c->comment)
+				printf(" comment=\"%s\"", c->comment);
+			printf("\n");
+		}
 	}
 
-	printf("  Waveform   : %s\n",
-	       anlz->waveform_preview ? "present" : "not present");
+	if (anlz->waveform_preview) {
+		printf("\nWaveform preview (first 40 cols):\n  ");
+		for (int i = 0; i < 40; i++)
+			printf("%02x ", anlz->waveform_preview->cols[i]);
+		printf("...\n");
+	}
 
 	print_bar();
 	anlz_free(anlz);
+}
+
+//
+// Usage
+//
+
+static void usage(const char *prog)
+{
+	fprintf(stderr,
+	        "usage: %s <usb-root> [command] [args...]\n"
+	        "\n"
+	        "Commands:\n"
+	        "  (none)                  library summary\n"
+	        "  tracks                  list all tracks\n"
+	        "  playlists               list all playlists\n"
+	        "  playlist <name|id>      show playlist contents\n"
+	        "  track <id>              show track details + analysis\n"
+	        "  history                 list history playlists\n"
+	        "  search <term>           search tracks by title/artist\n"
+	        "\n"
+	        "Debug mode (raw file inspection):\n"
+	        "  %s --debug pdb <file>   dump raw PDB file\n"
+	        "  %s --debug anlz <file>  dump raw ANLZ file\n"
+	        "\n"
+	        "Example:\n"
+	        "  %s /run/media/roeland/MIXXX/\n"
+	        "  %s /run/media/roeland/MIXXX/ track 42\n",
+	        prog, prog, prog, prog, prog);
 }
 
 //
@@ -282,54 +779,74 @@ static void cmd_anlz(const char *anlz_path)
 int main(int argc, char *argv[])
 {
 	if (argc < 2) {
-		fprintf(stderr,
-		        "usage: %s <export.pdb> [playlists|tracks|track <id>|"
-		        "playlist <name>|history|anlz <file.dat>]\n",
-		        argv[0]);
+		usage(argv[0]);
 		return 1;
 	}
 
-	const char *pdb_path = argv[1];
-	const char *subcmd   = argc > 2 ? argv[2] : NULL;
-
-	/* ANLZ-only path: no PDB needed */
-	if (subcmd && strcmp(subcmd, "anlz") == 0) {
+	/* debug mode */
+	if (strcmp(argv[1], "--debug") == 0) {
 		if (argc < 4) {
-			fprintf(stderr, "usage: %s <export.pdb> anlz <file.dat>\n", argv[0]);
+			usage(argv[0]);
 			return 1;
 		}
 
-		cmd_anlz(argv[3]);
-		return 0;
+		if (strcmp(argv[2], "pdb") == 0) {
+			debug_pdb(argv[3]);
+			return 0;
+		}
+
+		if (strcmp(argv[2], "anlz") == 0) {
+			debug_anlz(argv[3]);
+			return 0;
+		}
+
+		fprintf(stderr, "unknown debug type '%s'\n", argv[2]);
+		return 1;
 	}
 
-	pdb_db_t *db = pdb_open(pdb_path);
+	/* normal mode: discover paths from USB root */
+	rbx_paths_t paths;
 
-	if (!db)
+	if (discover_paths(argv[1], &paths) != 0)
 		return 1;
 
+	pdb_db_t *db = pdb_open(paths.pdb_path);
+
+	if (!db) {
+		fprintf(stderr, "error: failed to open database '%s'\n", paths.pdb_path);
+		return 1;
+	}
+
+	const char *subcmd = argc > 2 ? argv[2] : NULL;
+
 	if (!subcmd) {
-		cmd_summary(db);
-	} else if (strcmp(subcmd, "playlists") == 0) {
-		cmd_playlists(db);
+		cmd_summary(db, &paths);
 	} else if (strcmp(subcmd, "tracks") == 0) {
 		cmd_tracks(db);
-	} else if (strcmp(subcmd, "track") == 0) {
-		if (argc < 4) {
-			fprintf(stderr, "track: missing id\n");
-		} else {
-			cmd_track(db, (uint32_t)strtoul(argv[3], NULL, 10));
-		}
+	} else if (strcmp(subcmd, "playlists") == 0) {
+		cmd_playlists(db);
 	} else if (strcmp(subcmd, "playlist") == 0) {
 		if (argc < 4) {
 			fprintf(stderr, "playlist: missing name or id\n");
 		} else {
-			cmd_playlist(db, argv[3]);
+			cmd_playlist(db, &paths, argv[3]);
+		}
+	} else if (strcmp(subcmd, "track") == 0) {
+		if (argc < 4) {
+			fprintf(stderr, "track: missing id\n");
+		} else {
+			cmd_track(db, &paths, (uint32_t)strtoul(argv[3], NULL, 10));
 		}
 	} else if (strcmp(subcmd, "history") == 0) {
 		cmd_history(db);
+	} else if (strcmp(subcmd, "search") == 0) {
+		if (argc < 4) {
+			fprintf(stderr, "search: missing term\n");
+		} else {
+			cmd_search(db, argv[3]);
+		}
 	} else {
-		fprintf(stderr, "unknown subcommand '%s'\n", subcmd);
+		fprintf(stderr, "unknown command '%s'\n", subcmd);
 		pdb_free(db);
 		return 1;
 	}

@@ -16,6 +16,7 @@
 #include <string.h>
 #include <errno.h>
 #include <iconv.h>
+#include <ctype.h>
 
 //
 // Internal helpers
@@ -43,58 +44,93 @@ static const uint8_t *page_ptr(const pdb_db_t *db, uint32_t index)
  * Return the number of active row offsets on a data page.
  * The count is encoded split across two fields.
  */
-static uint32_t page_num_rows(const pdb_page_header_t *hdr)
-{
-	uint16_t large = (uint16_t)(hdr->num_rows_large & 0x1fff);
 
-	if (large != 0x1fff)
-		return large;
-
-	return hdr->num_rows_small;
-}
+/*
+ * Get row count from the row index area at end of page.
+ */
 
 /*
  * Return 1 if the page is a normal data page (not a "strange" index page).
  */
-static int page_is_data(const pdb_page_header_t *hdr)
+
+/*
+ * Row index format (from rekordbox-explorer analysis):
+ * 
+ * Page header at byte 24-27 contains packed info:
+ *   bits 0-12:  num_row_offsets (13 bits)
+ *   bits 13-23: num_rows (11 bits)
+ *   bits 24-31: page_flags (8 bits)
+ *
+ * Rows are organized in groups of up to 16 at the end of the page.
+ * Each group is 0x24 (36) bytes, containing:
+ *   - groupBase - 4: row_present_flags (uint16 bitmask)
+ *   - groupBase - 6 - (i*2): row_offset[i] for i=0..15
+ *
+ * Row offsets are relative to heap start (page + 40).
+ */
+
+static uint32_t page_num_row_offsets(const uint8_t *page)
 {
-	return (hdr->page_flags & 0x40) == 0;
+	uint32_t packed = u32le(page + 24);
+	return packed & 0x1FFF;  /* lower 13 bits */
 }
 
 /*
- * Row index entries are stored at the end of the page, growing backwards.
- * Each entry is a uint16_t offset from the start of the page to a row.
- * The presence bitmap is stored in the free bits of the row index.
- *
- * Returns the byte offset of row [row_index] within the page,
- * or 0 if the row is marked absent.
+ * Iterate all rows on a page and call callback for each.
+ * Returns number of rows processed.
  */
-static uint16_t page_row_offset(const uint8_t *page, uint32_t page_size,
-                                 uint32_t row_index)
+static int page_iterate_rows(const uint8_t *page, uint32_t page_size,
+                             void (*callback)(const uint8_t *row, void *ctx),
+                             void *ctx)
 {
-	/*
-	 * Row index entries are stored backwards from the end of the page.
-	 * Even-numbered entries are offsets; the following odd entry holds
-	 * the presence bitmask for a group of up to 16 rows.
-	 *
-	 * Group layout (all uint16_t, reading from end of page backwards):
-	 *   slot 2n+1 (odd)  → presence bits for rows n*16 … n*16+15
-	 *   slot 2n   (even) → offset of row n*16+0
-	 *   slot 2n-2        → offset of row n*16+1
-	 *   ...
-	 */
-	uint32_t group     = row_index / 16;
-	uint32_t bit       = row_index % 16;
-
-	/* offset of the presence word for this group from end of page */
-	size_t   pres_off  = page_size - (size_t)(group * 2 + 1) * 2;
-	uint16_t presence  = u16le(page + pres_off);
-
-	if (!(presence & (1u << bit)))
-		return 0;   /* row not present */
-
-	size_t   row_slot  = page_size - (size_t)(group * 2 + 2 + bit) * 2;
-	return u16le(page + row_slot);
+	uint32_t num_row_offsets = page_num_row_offsets(page);
+	uint8_t page_flags = page[27];
+	
+	/* Skip non-data pages (bit 6 set) */
+	if (page_flags & 0x40)
+		return 0;
+	
+	if (num_row_offsets == 0 || num_row_offsets > 2000)
+		return 0;
+	
+	int rows_processed = 0;
+	uint32_t num_groups = (num_row_offsets + 15) / 16;
+	const uint8_t *heap = page + 40;  /* data starts after 40-byte header */
+	
+	for (uint32_t g = 0; g < num_groups; g++) {
+		/* Group base is at end of page, each group is 0x24 bytes */
+		uint32_t group_base = page_size - (g * 0x24);
+		
+		if (group_base < 44 || group_base > page_size)
+			continue;
+		
+		/* Row present flags at groupBase - 4 */
+		uint16_t present_flags = u16le(page + group_base - 4);
+		
+		/* Parse up to 16 rows in this group */
+		for (int i = 0; i < 16; i++) {
+			/* Check if row is present */
+			if (!((present_flags >> i) & 1))
+				continue;
+			
+			/* Row offset at groupBase - 6 - (i * 2) */
+			uint32_t ofs_pos = group_base - 6 - (i * 2);
+			if (ofs_pos < 40 || ofs_pos + 2 > page_size)
+				continue;
+			
+			uint16_t row_offset = u16le(page + ofs_pos);
+			const uint8_t *row = heap + row_offset;
+			
+			/* Validate row is within page */
+			if (row < page + 40 || row >= page + page_size - 40)
+				continue;
+			
+			callback(row, ctx);
+			rows_processed++;
+		}
+	}
+	
+	return rows_processed;
 }
 
 //
@@ -105,6 +141,7 @@ static uint16_t page_row_offset(const uint8_t *page, uint32_t page_size,
  * DeviceSQL strings start with a type byte:
  *   0x40 → single-byte chars, next byte is length (in chars, not bytes)
  *   0x90 → UTF-16LE, next two bytes are length in bytes
+ *   < 0x40 → the first byte IS the length, followed by ASCII data
  *
  * Returns a newly allocated UTF-8 string, or NULL on failure.
  */
@@ -157,6 +194,34 @@ char *pdb_decode_string(const uint8_t *base, uint16_t offset)
 		return out;
 	}
 
+	/* 
+	 * Short ASCII format: if byte is odd, length = byte >> 1
+	 * The actual string length is (byte >> 1) - 1
+	 */
+	if (enc % 2 == 1) {
+		uint8_t len = (enc >> 1);
+		if (len < 1)
+			return strdup("");
+		len--;  /* actual string length is one less */
+		
+		char *s = malloc(len + 1);
+		if (!s)
+			return NULL;
+
+		/* Copy only printable ASCII characters */
+		int actual_len = 0;
+		for (int i = 0; i < len; i++) {
+			uint8_t c = p[1 + i];
+			if (c >= 0x20 && c < 0x7f) {
+				s[actual_len++] = c;
+			} else if (c == 0 || c < 0x20) {
+				break;
+			}
+		}
+		s[actual_len] = '\0';
+		return s;
+	}
+
 	/* unknown encoding: return empty */
 	return strdup("");
 }
@@ -197,62 +262,175 @@ static int dyn_push(dyn_array_t *a, const void *elem)
 //
 
 /*
- * Parse a track row at raw offset [row_off] within [page].
+ * Parse a track row at [r].
  * String offsets inside a track row are 16-bit, relative to row start.
  */
-static int parse_track_row(const uint8_t *page, uint16_t row_off,
-                            dyn_array_t *out)
+static int parse_track_row(const uint8_t *r, dyn_array_t *out)
 {
-	const uint8_t *r = page + row_off;
 	pdb_track_t    t;
 
 	memset(&t, 0, sizeof t);
 
-	t.artist_id   = u32le(r + 0x00);
-	t.album_id    = u32le(r + 0x04);
-	t.genre_id    = u32le(r + 0x08);
-	/* r+0x0c unknown */
-	t.id          = u32le(r + 0x10);
-	/* r+0x14 unknown */
-	t.label_id    = u32le(r + 0x18);
-	t.key_id      = u32le(r + 0x1c);
-	t.color_id    = u32le(r + 0x20);
-	/* r+0x24 unknown */
-	t.rating      = r[0x27];
-	t.artwork_id  = u32le(r + 0x28);
-	t.sample_rate = u32le(r + 0x2c);
-	t.duration_sec= u32le(r + 0x30);
-	/* r+0x34 unknown */
-	t.bit_rate    = u32le(r + 0x38);
-	t.disc_number = u16le(r + 0x3e);
-	t.year        = u16le(r + 0x40);
-	t.bpm         = u16le(r + 0x42);
-	/* r+0x44..0x57 unknown */
-	t.color_id    = r[0x58];
-	t.rating      = r[0x59];
-	t.file_type   = u16le(r + 0x3c) & 0xff;
-
 	/*
-	 * String offset array starts at byte 0x5e (after the 2-byte "mysterious 3").
-	 * There are 21 string slots; each is a uint16_t offset from row start.
-	 * Slot indices (0-based, from the deep-symmetry analysis):
-	 *   0  isrc       8  composer    16  mix_name
-	 *   1  unknown    9  comment     17  label_name (dup)
-	 *   2  title      10 original_artist 18 original_album
-	 *   3  unknown    11 remixer     19 analyze_path
-	 *   4  artist     12 key_name    20 unknown
-	 *   5  unknown    13 date_added
-	 *   6  album      14 analyze_path (repeated)
-	 *   7  genre      15 file_path
+	 * String offset array at 0x5e contains 21 uint16_t offsets.
+	 * Each offset points into a string heap. The string starts
+	 * with a length byte (or 0x90 for UTF-16), then the data.
 	 */
-	const uint8_t *offsets = r + 0x5e;
-
-	t.title        = pdb_decode_string(r, u16le(offsets +  2 * 2));
-	t.artist       = pdb_decode_string(r, u16le(offsets +  4 * 2));
-	t.album        = pdb_decode_string(r, u16le(offsets +  6 * 2));
-	t.comment      = pdb_decode_string(r, u16le(offsets +  9 * 2));
-	t.file_path    = pdb_decode_string(r, u16le(offsets + 15 * 2));
-	t.analyze_path = pdb_decode_string(r, u16le(offsets + 19 * 2));
+	const uint8_t *off_tbl = r + 0x5e;
+	uint16_t offsets[21];
+	
+	for (int i = 0; i < 21; i++) {
+		offsets[i] = u16le(off_tbl + i * 2);
+	}
+	
+	/* Extract strings - use pdb_decode_string which handles length bytes */
+	char *strings[21] = {0};
+	
+	for (int i = 0; i < 21; i++) {
+		if (offsets[i] > 0x80 && offsets[i] < 0x600) {
+			strings[i] = pdb_decode_string(r, offsets[i]);
+		}
+		if (!strings[i]) {
+			strings[i] = strdup("");
+		}
+	}
+	
+	/*
+	 * String slot indices from rekordbox-explorer:
+	 *   Slot 17: title
+	 *   Slot 20: file_path
+	 *   Slot 10: date_added
+	 */
+	
+	/* Title from slot 17 */
+	if (strings[17] && strings[17][0]) {
+		t.title = strdup(strings[17]);
+	} else {
+		t.title = strdup("");
+	}
+	
+	/* File path from slot 20, or search if not found */
+	if (strings[20] && strings[20][0] && strings[20][0] == '/') {
+		t.file_path = strdup(strings[20]);
+	} else {
+		/* Search for /Contents/ path in row data */
+		t.file_path = strdup("");
+		for (int off = 0x100; off < 0x500; off++) {
+			if (r[off] == '/' && r[off+1] == 'C' && r[off+2] == 'o' && 
+			    r[off+3] == 'n' && r[off+4] == 't') {
+				int len = 0;
+				while (off + len < 0x600 && r[off + len] >= 0x20 && r[off + len] < 0x7f)
+					len++;
+				free(t.file_path);
+				t.file_path = malloc(len + 1);
+				if (t.file_path) {
+					memcpy(t.file_path, r + off, len);
+					t.file_path[len] = '\0';
+				} else {
+					t.file_path = strdup("");
+				}
+				break;
+			}
+		}
+	}
+	
+	/* Search for USBANLZ path */
+	t.analyze_path = strdup("");
+	for (int off = 0x80; off < 0x300; off++) {
+		if (r[off] == 'U' && r[off+1] == 'S' && r[off+2] == 'B' && 
+		    r[off+3] == 'A' && r[off+4] == 'N') {
+			/* Found USBANLZ, look for start of path */
+			int start = off;
+			/* Look back for / */
+			for (int back = off - 1; back > off - 20 && back > 0; back--) {
+				if (r[back] == '/') {
+					start = back;
+					break;
+				}
+			}
+			int len = 0;
+			while (start + len < 0x400 && r[start + len] >= 0x20 && r[start + len] < 0x7f)
+				len++;
+			
+			/* Check if we need to prepend /PIONEER */
+			int need_prefix = (r[start] != '/' || r[start+1] != 'P');
+			size_t prefix_len = need_prefix ? 8 : 0;  /* "/PIONEER" = 8 chars */
+			
+			free(t.analyze_path);
+			t.analyze_path = malloc(prefix_len + len + 1);
+			if (t.analyze_path) {
+				if (need_prefix) {
+					memcpy(t.analyze_path, "/PIONEER", 8);
+				}
+				memcpy(t.analyze_path + prefix_len, r + start, len);
+				t.analyze_path[prefix_len + len] = '\0';
+			} else {
+				t.analyze_path = strdup("");
+			}
+			break;
+		}
+	}
+	
+	/* Extract artist - look for " - " pattern before title in the full filename */
+	t.artist = strdup("");
+	if (t.file_path && t.file_path[0]) {
+		/* Get just the filename from path */
+		char *slash = strrchr(t.file_path, '/');
+		char *fname = slash ? slash + 1 : t.file_path;
+		char *dash = strstr(fname, " - ");
+		if (dash) {
+			size_t artist_len = dash - fname;
+			free(t.artist);
+			t.artist = malloc(artist_len + 1);
+			if (t.artist) {
+				memcpy(t.artist, fname, artist_len);
+				t.artist[artist_len] = '\0';
+			} else {
+				t.artist = strdup("");
+			}
+		}
+	}
+	
+	t.album = strdup("");
+	t.comment = strdup("");
+	
+	/* Free temp strings */
+	for (int i = 0; i < 21; i++) {
+		free(strings[i]);
+	}
+	
+	/*
+	 * Fixed field parsing - offsets from rekordbox-explorer kaitai spec:
+	 * 0x00: subtype (u16) - always 0x24
+	 * 0x08: sample_rate (u32)
+	 * 0x20: key_id (u32)
+	 * 0x28: label_id (u32)
+	 * 0x30: bitrate (u32)
+	 * 0x38: tempo (u32) - BPM * 100
+	 * 0x3C: genre_id (u32)
+	 * 0x40: album_id (u32)
+	 * 0x44: artist_id (u32)
+	 * 0x48: id (u32)
+	 * 0x50: year (u16)
+	 * 0x54: duration (u16)
+	 * 0x59: rating (u8)
+	 */
+	t.id          = u32le(r + 0x48);
+	t.sample_rate = u32le(r + 0x08);
+	t.bpm         = u32le(r + 0x38);  /* BPM * 100 */
+	t.duration_sec= u16le(r + 0x54);
+	t.bit_rate    = u32le(r + 0x30);
+	t.year        = u16le(r + 0x50);
+	t.rating      = r[0x59];
+	t.artist_id   = u32le(r + 0x44);
+	t.album_id    = u32le(r + 0x40);
+	t.genre_id    = u32le(r + 0x3C);
+	t.label_id    = u32le(r + 0x28);
+	t.key_id      = u32le(r + 0x20);
+	t.color_id    = 0;
+	t.artwork_id  = 0;
+	t.disc_number = 0;
+	t.file_type   = 0;
 
 	if (dyn_push(out, &t) != 0) {
 		free(t.title);
@@ -267,13 +445,24 @@ static int parse_track_row(const uint8_t *page, uint16_t row_off,
 }
 
 /*
- * Walk all data pages for table [table_index] and invoke [row_cb]
- * for every present row.
+ * Walk all data pages for table [table_index] and invoke callback
+ * for every present row using the row group iteration.
  */
-typedef int (*row_cb_t)(const uint8_t *page, uint16_t row_off, void *userdata);
+
+struct walk_ctx {
+	dyn_array_t *out;
+	int (*parser)(const uint8_t *row, dyn_array_t *out);
+};
+
+static void walk_row_callback(const uint8_t *row, void *ctx)
+{
+	struct walk_ctx *wc = (struct walk_ctx *)ctx;
+	wc->parser(row, wc->out);
+}
 
 static int walk_table(const pdb_db_t *db, uint32_t table_index,
-                       row_cb_t cb, void *userdata)
+                       int (*parser)(const uint8_t *row, dyn_array_t *out),
+                       dyn_array_t *out)
 {
 	const pdb_file_header_t *fhdr  = (const pdb_file_header_t *)db->data;
 	const pdb_table_ptr_t   *tptrs = (const pdb_table_ptr_t *)
@@ -285,27 +474,19 @@ static int walk_table(const pdb_db_t *db, uint32_t table_index,
 	const pdb_table_ptr_t *tp = &tptrs[table_index];
 	uint32_t               page_idx = tp->first_page;
 
+	struct walk_ctx ctx = { .out = out, .parser = parser };
+
 	while (page_idx && page_idx != 0xffffffff) {
 		const uint8_t          *page = page_ptr(db, page_idx);
+		
+		if (!page)
+			break;  /* page out of range */
+		
 		const pdb_page_header_t *hdr = (const pdb_page_header_t *)page;
 
-		if (!page_is_data(hdr)) {
-			page_idx = hdr->next_page;
-			continue;
-		}
-
-		uint32_t num_rows = page_num_rows(hdr);
-
-		for (uint32_t i = 0; i < num_rows; i++) {
-			uint16_t row_off = page_row_offset(page, db->page_size, i);
-
-			if (row_off == 0)
-				continue;
-
-			int rc = cb(page, row_off, userdata);
-
-			if (rc < 0)
-				return rc;
+		/* Only process pages that match our table type */
+		if (hdr->table_type == table_index) {
+			page_iterate_rows(page, db->page_size, walk_row_callback, &ctx);
 		}
 
 		page_idx = hdr->next_page;
@@ -315,28 +496,30 @@ static int walk_table(const pdb_db_t *db, uint32_t table_index,
 }
 
 //
-// Per-table walk callbacks
+// Per-table row parsers (new signature: receives row pointer directly)
 //
 
-static int cb_track(const uint8_t *page, uint16_t row_off, void *userdata)
+static int parse_artist_row(const uint8_t *r, dyn_array_t *arr)
 {
-	return parse_track_row(page, row_off, (dyn_array_t *)userdata);
-}
-
-typedef struct {
-	dyn_array_t *arr;
-	size_t       id_off;
-	size_t       str_off_off;
-} simple_cb_ctx_t;
-
-static int cb_artist(const uint8_t *page, uint16_t row_off, void *userdata)
-{
-	dyn_array_t *arr = (dyn_array_t *)userdata;
 	pdb_artist_t a;
 
 	memset(&a, 0, sizeof a);
-	a.id   = u32le(page + row_off + 0x08);
-	a.name = pdb_decode_string(page + row_off, u16le(page + row_off + 0x0c));
+	
+	/* Artist row: subtype (u16), index_shift (u16), id (u32), ... name offset */
+	uint16_t subtype = u16le(r);
+	a.id = u32le(r + 0x04);
+	
+	/* Name offset depends on subtype */
+	uint16_t name_off;
+	if ((subtype & 0x04) == 0x04) {
+		/* Long offset at 0x0a */
+		name_off = u16le(r + 0x0a);
+	} else {
+		/* Short offset at byte 9 */
+		name_off = r[9];
+	}
+	
+	a.name = pdb_decode_string(r, name_off);
 
 	if (dyn_push(arr, &a) != 0) {
 		free(a.name);
@@ -345,15 +528,14 @@ static int cb_artist(const uint8_t *page, uint16_t row_off, void *userdata)
 	return 0;
 }
 
-static int cb_album(const uint8_t *page, uint16_t row_off, void *userdata)
+static int parse_album_row(const uint8_t *r, dyn_array_t *arr)
 {
-	dyn_array_t *arr = (dyn_array_t *)userdata;
 	pdb_album_t  a;
 
 	memset(&a, 0, sizeof a);
-	a.artist_id = u32le(page + row_off + 0x00);
-	a.id        = u32le(page + row_off + 0x08);
-	a.name      = pdb_decode_string(page + row_off, u16le(page + row_off + 0x0e));
+	a.artist_id = u32le(r + 0x00);
+	a.id        = u32le(r + 0x08);
+	a.name      = pdb_decode_string(r, u16le(r + 0x0e));
 
 	if (dyn_push(arr, &a) != 0) {
 		free(a.name);
@@ -362,14 +544,13 @@ static int cb_album(const uint8_t *page, uint16_t row_off, void *userdata)
 	return 0;
 }
 
-static int cb_genre(const uint8_t *page, uint16_t row_off, void *userdata)
+static int parse_genre_row(const uint8_t *r, dyn_array_t *arr)
 {
-	dyn_array_t *arr = (dyn_array_t *)userdata;
 	pdb_genre_t  g;
 
 	memset(&g, 0, sizeof g);
-	g.id   = u32le(page + row_off + 0x00);
-	g.name = pdb_decode_string(page + row_off, u16le(page + row_off + 0x04));
+	g.id   = u32le(r + 0x00);
+	g.name = pdb_decode_string(r, u16le(r + 0x04));
 
 	if (dyn_push(arr, &g) != 0) {
 		free(g.name);
@@ -378,14 +559,13 @@ static int cb_genre(const uint8_t *page, uint16_t row_off, void *userdata)
 	return 0;
 }
 
-static int cb_label(const uint8_t *page, uint16_t row_off, void *userdata)
+static int parse_label_row(const uint8_t *r, dyn_array_t *arr)
 {
-	dyn_array_t *arr = (dyn_array_t *)userdata;
 	pdb_label_t  l;
 
 	memset(&l, 0, sizeof l);
-	l.id   = u32le(page + row_off + 0x00);
-	l.name = pdb_decode_string(page + row_off, u16le(page + row_off + 0x04));
+	l.id   = u32le(r + 0x00);
+	l.name = pdb_decode_string(r, u16le(r + 0x04));
 
 	if (dyn_push(arr, &l) != 0) {
 		free(l.name);
@@ -394,14 +574,13 @@ static int cb_label(const uint8_t *page, uint16_t row_off, void *userdata)
 	return 0;
 }
 
-static int cb_key(const uint8_t *page, uint16_t row_off, void *userdata)
+static int parse_key_row(const uint8_t *r, dyn_array_t *arr)
 {
-	dyn_array_t *arr = (dyn_array_t *)userdata;
 	pdb_key_t    k;
 
 	memset(&k, 0, sizeof k);
-	k.id   = u32le(page + row_off + 0x00);
-	k.name = pdb_decode_string(page + row_off, u16le(page + row_off + 0x04));
+	k.id   = u32le(r + 0x00);
+	k.name = pdb_decode_string(r, u16le(r + 0x04));
 
 	if (dyn_push(arr, &k) != 0) {
 		free(k.name);
@@ -410,14 +589,13 @@ static int cb_key(const uint8_t *page, uint16_t row_off, void *userdata)
 	return 0;
 }
 
-static int cb_artwork(const uint8_t *page, uint16_t row_off, void *userdata)
+static int parse_artwork_row(const uint8_t *r, dyn_array_t *arr)
 {
-	dyn_array_t *arr = (dyn_array_t *)userdata;
 	pdb_artwork_t a;
 
 	memset(&a, 0, sizeof a);
-	a.id   = u32le(page + row_off + 0x00);
-	a.path = pdb_decode_string(page + row_off, u16le(page + row_off + 0x04));
+	a.id   = u32le(r + 0x00);
+	a.path = pdb_decode_string(r, u16le(r + 0x04));
 
 	if (dyn_push(arr, &a) != 0) {
 		free(a.path);
@@ -426,18 +604,17 @@ static int cb_artwork(const uint8_t *page, uint16_t row_off, void *userdata)
 	return 0;
 }
 
-static int cb_playlist_node(const uint8_t *page, uint16_t row_off, void *userdata)
+static int parse_playlist_row(const uint8_t *r, dyn_array_t *arr)
 {
-	dyn_array_t        *arr = (dyn_array_t *)userdata;
 	pdb_playlist_node_t n;
 
 	memset(&n, 0, sizeof n);
-	n.parent_id = u32le(page + row_off + 0x00);
-	n.is_folder  = page[row_off + 0x04];
+	n.parent_id = u32le(r + 0x00);
+	n.is_folder  = r[0x04];
 	/* 3 unknown bytes */
-	n.id         = u32le(page + row_off + 0x08);
+	n.id         = u32le(r + 0x08);
 	/* 4 unknown bytes */
-	n.name       = pdb_decode_string(page + row_off, u16le(page + row_off + 0x10));
+	n.name       = pdb_decode_string(r, u16le(r + 0x10));
 
 	if (dyn_push(arr, &n) != 0) {
 		free(n.name);
@@ -446,26 +623,24 @@ static int cb_playlist_node(const uint8_t *page, uint16_t row_off, void *userdat
 	return 0;
 }
 
-static int cb_playlist_entry(const uint8_t *page, uint16_t row_off, void *userdata)
+static int parse_playlist_entry_row(const uint8_t *r, dyn_array_t *arr)
 {
-	dyn_array_t         *arr = (dyn_array_t *)userdata;
 	pdb_playlist_entry_t e;
 
 	memset(&e, 0, sizeof e);
-	e.entry_index = u32le(page + row_off + 0x00);
-	e.track_id    = u32le(page + row_off + 0x04);
-	e.playlist_id = u32le(page + row_off + 0x08);
+	e.entry_index = u32le(r + 0x00);
+	e.track_id    = u32le(r + 0x04);
+	e.playlist_id = u32le(r + 0x08);
 	return dyn_push(arr, &e);
 }
 
-static int cb_history_playlist(const uint8_t *page, uint16_t row_off, void *userdata)
+static int parse_history_playlist_row(const uint8_t *r, dyn_array_t *arr)
 {
-	dyn_array_t            *arr = (dyn_array_t *)userdata;
 	pdb_history_playlist_t  h;
 
 	memset(&h, 0, sizeof h);
-	h.id   = u32le(page + row_off + 0x00);
-	h.name = pdb_decode_string(page + row_off, u16le(page + row_off + 0x04));
+	h.id   = u32le(r + 0x00);
+	h.name = pdb_decode_string(r, u16le(r + 0x04));
 
 	if (dyn_push(arr, &h) != 0) {
 		free(h.name);
@@ -474,37 +649,32 @@ static int cb_history_playlist(const uint8_t *page, uint16_t row_off, void *user
 	return 0;
 }
 
-static int cb_history_entry(const uint8_t *page, uint16_t row_off, void *userdata)
+static int parse_history_entry_row(const uint8_t *r, dyn_array_t *arr)
 {
-	dyn_array_t         *arr = (dyn_array_t *)userdata;
 	pdb_history_entry_t  e;
 
 	memset(&e, 0, sizeof e);
-	e.entry_index = u32le(page + row_off + 0x00);
-	e.track_id    = u32le(page + row_off + 0x04);
-	e.playlist_id = u32le(page + row_off + 0x08);
+	e.entry_index = u32le(r + 0x00);
+	e.track_id    = u32le(r + 0x04);
+	e.playlist_id = u32le(r + 0x08);
 	return dyn_push(arr, &e);
 }
 
 //
 // Find the table index for a given pdb_table_type_t
+// Table index directly equals table type in the pointer array.
 //
 
 static int find_table_index(const pdb_db_t *db, pdb_table_type_t type,
                              uint32_t *out_index)
 {
-	const pdb_file_header_t *fhdr  = (const pdb_file_header_t *)db->data;
-	const pdb_table_ptr_t   *tptrs = (const pdb_table_ptr_t *)
-	                                  (db->data + sizeof(pdb_file_header_t));
+	const pdb_file_header_t *fhdr = (const pdb_file_header_t *)db->data;
 
-	for (uint32_t i = 0; i < fhdr->num_tables; i++) {
-		if (tptrs[i].type == (uint32_t)type) {
-			*out_index = i;
-			return 0;
-		}
-	}
+	if ((uint32_t)type >= fhdr->num_tables)
+		return -1;
 
-	return -1;
+	*out_index = (uint32_t)type;
+	return 0;
 }
 
 //
@@ -571,27 +741,27 @@ pdb_db_t *pdb_open(const char *path)
 
 	/* parse every table */
 
-#define PARSE_TABLE(TYPE, FIELD, CB, ELEM_TYPE) \
+#define PARSE_TABLE(TYPE, FIELD, PARSER, ELEM_TYPE) \
 	do { \
 		uint32_t    tidx; \
 		dyn_array_t arr = { NULL, 0, 0, sizeof(ELEM_TYPE) }; \
 		if (find_table_index(db, TYPE, &tidx) == 0) \
-			walk_table(db, tidx, CB, &arr); \
+			walk_table(db, tidx, PARSER, &arr); \
 		db->FIELD     = arr.data; \
 		db->num_##FIELD = arr.count; \
 	} while (0)
 
-	PARSE_TABLE(PDB_TABLE_TRACKS,          tracks,            cb_track,            pdb_track_t);
-	PARSE_TABLE(PDB_TABLE_ARTISTS,         artists,           cb_artist,           pdb_artist_t);
-	PARSE_TABLE(PDB_TABLE_ALBUMS,          albums,            cb_album,            pdb_album_t);
-	PARSE_TABLE(PDB_TABLE_GENRES,          genres,            cb_genre,            pdb_genre_t);
-	PARSE_TABLE(PDB_TABLE_LABELS,          labels,            cb_label,            pdb_label_t);
-	PARSE_TABLE(PDB_TABLE_KEYS,            keys,              cb_key,              pdb_key_t);
-	PARSE_TABLE(PDB_TABLE_ARTWORK,         artworks,          cb_artwork,          pdb_artwork_t);
-	PARSE_TABLE(PDB_TABLE_PLAYLIST_TREE,   playlist_nodes,    cb_playlist_node,    pdb_playlist_node_t);
-	PARSE_TABLE(PDB_TABLE_PLAYLIST_ENTRY,  playlist_entries,  cb_playlist_entry,   pdb_playlist_entry_t);
-	PARSE_TABLE(PDB_TABLE_HISTORY_PLAYLIST,history_playlists, cb_history_playlist, pdb_history_playlist_t);
-	PARSE_TABLE(PDB_TABLE_HISTORY_ENTRY,   history_entries,   cb_history_entry,    pdb_history_entry_t);
+	PARSE_TABLE(PDB_TABLE_TRACKS,          tracks,            parse_track_row,     pdb_track_t);
+	PARSE_TABLE(PDB_TABLE_ARTISTS,         artists,           parse_artist_row,    pdb_artist_t);
+	PARSE_TABLE(PDB_TABLE_ALBUMS,          albums,            parse_album_row,     pdb_album_t);
+	PARSE_TABLE(PDB_TABLE_GENRES,          genres,            parse_genre_row,     pdb_genre_t);
+	PARSE_TABLE(PDB_TABLE_LABELS,          labels,            parse_label_row,     pdb_label_t);
+	PARSE_TABLE(PDB_TABLE_KEYS,            keys,              parse_key_row,       pdb_key_t);
+	PARSE_TABLE(PDB_TABLE_ARTWORK,         artworks,          parse_artwork_row,   pdb_artwork_t);
+	PARSE_TABLE(PDB_TABLE_PLAYLIST_TREE,   playlist_nodes,    parse_playlist_row,  pdb_playlist_node_t);
+	PARSE_TABLE(PDB_TABLE_PLAYLIST_ENTRY,  playlist_entries,  parse_playlist_entry_row, pdb_playlist_entry_t);
+	PARSE_TABLE(PDB_TABLE_HISTORY_PLAYLIST,history_playlists, parse_history_playlist_row, pdb_history_playlist_t);
+	PARSE_TABLE(PDB_TABLE_HISTORY_ENTRY,   history_entries,   parse_history_entry_row, pdb_history_entry_t);
 
 #undef PARSE_TABLE
 

@@ -74,7 +74,7 @@ typedef enum {
 } pdb_str_enc_t;
 
 //
-// File header (first page, first 32+ bytes)
+// File header (first page, first 32 bytes)
 //
 
 typedef struct __attribute__((packed)) {
@@ -84,19 +84,19 @@ typedef struct __attribute__((packed)) {
 	uint32_t next_unused_page;  /* index of next page that hasn't been used */
 	uint32_t unknown1;
 	uint32_t sequence;          /* global write sequence counter */
-	uint8_t  gap[4];            /* padding */
+	uint8_t  gap[8];            /* padding to 32 bytes */
 	/* followed by num_tables × pdb_table_ptr_t entries */
 } pdb_file_header_t;
 
 //
 // Table pointer in the file header (one per table type)
+// NOTE: The type is NOT stored here - it's stored in each page header.
+// Table index in this array corresponds to table type.
 //
 
 typedef struct __attribute__((packed)) {
-	uint32_t type;              /* pdb_table_type_t */
-	uint32_t empty_candidate;   /* index of a page with free space */
-	uint32_t first_page;        /* index of the first page for this table */
 	uint32_t last_page;         /* index of the last page for this table */
+	uint32_t first_page;        /* index of the first page for this table */
 } pdb_table_ptr_t;
 
 //
