@@ -5,6 +5,7 @@ LDFLAGS = -lm
 TARGET  = rbxread
 SRCS    = src/pdb.c src/anlz.c src/setting.c src/rbxread.c
 OBJS    = $(SRCS:src/%.c=build/%.o)
+DEPS    = $(OBJS:.o=.d)
 
 PREFIX  = /usr/local
 BINDIR  = $(PREFIX)/bin
@@ -20,10 +21,12 @@ build:
 	mkdir -p build
 
 build/%.o: src/%.c
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) $(OBJS) -o $@ $(LDFLAGS)
+
+-include $(DEPS)
 
 dist:
 	tar -czf $(DIST_NAME) $(DIST_FILES)

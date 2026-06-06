@@ -429,7 +429,7 @@ static int parse_track_row(const uint8_t *r, dyn_array_t *out)
 	t.color_id    = 0;
 	t.artwork_id  = 0;
 	t.disc_number = 0;
-	t.file_type   = 0;
+	t.file_type   = r[0x5A];
 
 	if (dyn_push(out, &t) != 0) {
 		free(t.title);
@@ -954,7 +954,11 @@ const char *pdb_file_type_str(uint8_t file_type)
 	case PDB_FILE_TYPE_FLAC: return "FLAC";
 	case PDB_FILE_TYPE_WAV:  return "WAV";
 	case PDB_FILE_TYPE_AIFF: return "AIFF";
-	default:                 return "???";
+	default: {
+		static char buf[8];
+		snprintf(buf, sizeof buf, "0x%02x", file_type);
+		return buf;
+	}
 	}
 }
 

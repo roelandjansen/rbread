@@ -518,12 +518,6 @@ static void cmd_track(const pdb_db_t *db, const rbx_paths_t *paths, uint32_t id)
 	printf("  Rating        : %u/5\n", t->rating);
 	printf("  File path     : %s\n", t->file_path ? t->file_path : "");
 	printf("  Analyze path  : %s\n", t->analyze_path ? t->analyze_path : "");
-	printf("  Artist ID     : %u\n", t->artist_id);
-	printf("  Album ID      : %u\n", t->album_id);
-	printf("  Genre ID      : %u\n", t->genre_id);
-	printf("  Label ID      : %u\n", t->label_id);
-	printf("  Key ID        : %u\n", t->key_id);
-
 	if (art && art->path)
 		printf("  Artwork       : %s\n", art->path);
 
