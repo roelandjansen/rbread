@@ -188,3 +188,45 @@ Makefile
   https://github.com/Holzhaus/rekordcrate
 - Henry Betts original decoding notes:
   https://github.com/henrybetts/Rekordbox-Decoding
+
+---
+
+### MYSETTING.DAT / MYSETTING2.DAT / DJMMYSETTING.DAT / DEVSETTING.DAT
+
+Setting files live in `PIONEER/` on the USB root (same directory as `rekordbox/`).
+
+**File structure:**
+
+| Offset | Size | Field |
+|--------|------|-------|
+| 0 | 4 | `len_strings` (always 0x60) + 3 zero bytes |
+| 4 | 32 | `brand` — null-terminated ASCII |
+| 36 | 32 | `software` — null-terminated ASCII |
+| 68 | 32 | `version` — null-terminated ASCII |
+| 100 | 4 | `len_data` — LE uint32, body byte count |
+| 104 | N | data body (varies per file type) |
+| 104+N | 2 | CRC16-XMODEM checksum (LE) |
+| 106+N | 2 | zero padding |
+
+**Data body sizes:**
+
+| File | Bytes | Contents |
+|------|-------|----------|
+| `MYSETTING.DAT` | 40 | CDJ player settings |
+| `MYSETTING2.DAT` | 40 | CDJ extended settings |
+| `DJMMYSETTING.DAT` | 52 | DJM mixer settings |
+| `DEVSETTING.DAT` | 32 | Device/firmware settings (not fully decoded) |
+
+All enum values are offset from `0x80`. `0x00` is treated as the default/off state
+on hardware that does not implement a given feature (observed on CDJ-900NXS).
+
+**Usage:**
+
+```sh
+./rbxread /mnt/usb settings
+```
+
+**References:**
+
+- pyrekordbox setting format: https://pyrekordbox.readthedocs.io/en/stable/formats/mysetting.html
+- rekordcrate Setting struct: https://holzhaus.github.io/rekordcrate/rekordcrate/setting/struct.Setting.html

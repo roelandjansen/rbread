@@ -28,6 +28,7 @@
 
 #include "pdb.h"
 #include "anlz.h"
+#include "setting.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,6 +47,7 @@ typedef struct {
 	char root[PATH_MAX_LEN];
 	char pdb_path[PATH_MAX_LEN];
 	char anlz_root[PATH_MAX_LEN];
+	char setting_root[PATH_MAX_LEN];   /* PIONEER/ dir containing *SETTING.DAT */
 } rbx_paths_t;
 
 static int path_exists(const char *path)
@@ -107,6 +109,31 @@ static int discover_paths(const char *root, rbx_paths_t *paths)
 		if (path_exists(paths->anlz_root))
 			break;
 		paths->anlz_root[0] = '\0';
+	}
+
+	/* derive setting file root (directory containing *SETTING.DAT) */
+	const char *setting_candidates[] = {
+		"/PIONEER",
+		"/Contents/Pioneer",
+		NULL
+	};
+
+	paths->setting_root[0] = '\0';
+	for (const char **p = setting_candidates; *p; p++) {
+		char   probe[PATH_MAX_LEN];
+		size_t slen = strlen(*p);
+
+		if (rootlen + slen + 1 > sizeof probe)
+			continue;
+
+		memcpy(probe, paths->root, rootlen);
+		memcpy(probe + rootlen, *p, slen + 1);
+
+		if (path_exists(probe)) {
+			memcpy(paths->setting_root, probe,
+			       rootlen + slen + 1);
+			break;
+		}
 	}
 
 	return 0;
@@ -275,6 +302,8 @@ static void cmd_summary(const pdb_db_t *db, const rbx_paths_t *paths)
 	printf("  Database         : %s\n", paths->pdb_path);
 	printf("  Analysis files   : %s\n",
 	       paths->anlz_root[0] ? paths->anlz_root : "(not found)");
+	printf("  Settings         : %s\n",
+	       paths->setting_root[0] ? paths->setting_root : "(not found)");
 	print_bar();
 	printf("  Tracks           : %zu\n", db->num_tracks);
 	printf("  Artists          : %zu\n", db->num_artists);
@@ -885,6 +914,53 @@ static void cmd_play(const pdb_db_t *db, const rbx_paths_t *paths, uint32_t trac
 }
 
 //
+// Subcommand: settings — dump all *SETTING.DAT files from PIONEER/
+//
+
+static void cmd_settings(const rbx_paths_t *paths)
+{
+	if (!paths->setting_root[0]) {
+		fprintf(stderr, "settings: no settings directory found under '%s'\n",
+		        paths->root);
+		return;
+	}
+
+	static const char * const SETTING_FILES[] = {
+		"/MYSETTING.DAT",
+		"/MYSETTING2.DAT",
+		"/DJMMYSETTING.DAT",
+		"/DEVSETTING.DAT",
+		NULL
+	};
+
+	int found = 0;
+
+	for (const char * const *name = SETTING_FILES; *name; name++) {
+		char path[PATH_MAX_LEN];
+
+		snprintf(path, sizeof path, "%s%s",
+		         paths->setting_root, *name);
+
+		setting_t *s = setting_open(path);
+
+		if (!s)
+			continue;
+
+		found++;
+		print_bar();
+		setting_dump(s);
+		setting_free(s);
+	}
+
+	if (!found) {
+		fprintf(stderr, "settings: no *SETTING.DAT files found in '%s'\n",
+		        paths->setting_root);
+	} else {
+		print_bar();
+	}
+}
+
+//
 // Usage
 //
 
@@ -902,6 +978,7 @@ static void usage(const char *prog)
 	        "  history                 list history playlists\n"
 	        "  search <term>           search tracks by title/artist\n"
 	        "  play <id>               play track with mplayer\n"
+	        "  settings                dump player and mixer settings\n"
 	        "\n"
 	        "Debug mode (raw file inspection):\n"
 	        "  %s --debug pdb <file>   dump raw PDB file\n"
@@ -1013,13 +1090,42 @@ int main(int argc, char *argv[])
 		return 1;
 	}
 
-	const char *subcmd = argc > 2 ? argv[2] : NULL;
+	/*
+	 * If auto-discovery resolved the USB root and argv[1] matches a known
+	 * subcommand, treat argv[1] as the subcommand (USB root was implicit).
+	 * Otherwise argv[1] is the explicit USB root and argv[2] is the subcmd.
+	 */
+	static const char * const SUBCMDS[] = {
+		"tracks", "playlists", "playlist", "track",
+		"history", "search", "play", "settings", NULL
+	};
+
+	int argv1_is_subcmd = 0;
+
+	if (usb_root == auto_root && auto_root[0] != '\0') {
+		for (const char * const *s = SUBCMDS; *s; s++) {
+			if (strcmp(argv[1], *s) == 0) {
+				argv1_is_subcmd = 1;
+				break;
+			}
+		}
+	}
+
+	const char *subcmd;
+	int         arg3_idx;   /* index of the first argument after subcmd */
+
+	if (argv1_is_subcmd) {
+		subcmd   = argv[1];
+		arg3_idx = 2;
+	} else {
+		subcmd   = argc > 2 ? argv[2] : NULL;
+		arg3_idx = 3;
+	}
 
 	if (!subcmd) {
 		cmd_summary(db, &paths);
 	} else if (strcmp(subcmd, "tracks") == 0) {
-		/* Check for --csv flag */
-		if (argc > 3 && strcmp(argv[3], "--csv") == 0) {
+		if (argc > arg3_idx && strcmp(argv[arg3_idx], "--csv") == 0) {
 			cmd_tracks_csv(db);
 		} else {
 			cmd_tracks(db);
@@ -1027,19 +1133,19 @@ int main(int argc, char *argv[])
 	} else if (strcmp(subcmd, "playlists") == 0) {
 		cmd_playlists(db);
 	} else if (strcmp(subcmd, "playlist") == 0) {
-		if (argc < 4) {
+		if (argc <= arg3_idx) {
 			fprintf(stderr, "playlist: missing name or id\n");
 		} else {
-			cmd_playlist(db, &paths, argv[3]);
+			cmd_playlist(db, &paths, argv[arg3_idx]);
 		}
 	} else if (strcmp(subcmd, "track") == 0) {
-		if (argc < 4) {
+		if (argc <= arg3_idx) {
 			fprintf(stderr, "track: missing id\n");
 		} else {
 			char   *end;
-			long    v = strtol(argv[3], &end, 10);
+			long    v = strtol(argv[arg3_idx], &end, 10);
 			if (*end != '\0' || v <= 0) {
-				fprintf(stderr, "error: invalid track id '%s'\n", argv[3]);
+				fprintf(stderr, "error: invalid track id '%s'\n", argv[arg3_idx]);
 			} else {
 				cmd_track(db, &paths, (uint32_t)v);
 			}
@@ -1047,23 +1153,25 @@ int main(int argc, char *argv[])
 	} else if (strcmp(subcmd, "history") == 0) {
 		cmd_history(db);
 	} else if (strcmp(subcmd, "search") == 0) {
-		if (argc < 4) {
+		if (argc <= arg3_idx) {
 			fprintf(stderr, "search: missing term\n");
 		} else {
-			cmd_search(db, argv[3]);
+			cmd_search(db, argv[arg3_idx]);
 		}
 	} else if (strcmp(subcmd, "play") == 0) {
-		if (argc < 4) {
+		if (argc <= arg3_idx) {
 			fprintf(stderr, "play: missing track id\n");
 		} else {
 			char   *end;
-			long    v = strtol(argv[3], &end, 10);
+			long    v = strtol(argv[arg3_idx], &end, 10);
 			if (*end != '\0' || v <= 0) {
-				fprintf(stderr, "error: invalid track id '%s'\n", argv[3]);
+				fprintf(stderr, "error: invalid track id '%s'\n", argv[arg3_idx]);
 			} else {
 				cmd_play(db, &paths, (uint32_t)v);
 			}
 		}
+	} else if (strcmp(subcmd, "settings") == 0) {
+		cmd_settings(&paths);
 	} else {
 		fprintf(stderr, "unknown command '%s'\n", subcmd);
 		pdb_free(db);
