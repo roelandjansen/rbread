@@ -140,7 +140,7 @@ static void build_anlz_path(const rbx_paths_t *paths, const char *analyze_path,
 
 static void print_bar(void)
 {
-	printf("────────────────────────────────────────────────────────────────────────────────\n");
+	printf("-------------------------------------------------------------------------------------------------------------------\n");
 }
 
 static void print_track_oneline(const pdb_db_t *db, const pdb_track_t *t)
@@ -151,7 +151,7 @@ static void print_track_oneline(const pdb_db_t *db, const pdb_track_t *t)
 	const pdb_label_t  *label  = pdb_find_label(db, t->label_id);
 	const pdb_key_t    *key    = pdb_find_key(db, t->key_id);
 
-	printf("  %5u │ %-40.40s │ %-25.25s │ %-20.20s │ %-15.15s │ %3u:%02u │ %6.2f │ %-15.15s │ %4u │ %-5.5s\n",
+	printf("  %5u | %-40.40s | %-25.25s | %-20.20s | %-15.15s | %3u:%02u | %6.2f | %-15.15s | %4u | %-5.5s\n",
 	       t->id,
 	       t->title ? t->title : "(no title)",
 	       artist && artist->name ? artist->name : "",
@@ -195,7 +195,7 @@ static void print_track_csv(const pdb_db_t *db, const pdb_track_t *t)
 
 static void print_track_header(void)
 {
-	printf("     ID │ %-40s │ %-25s │ %-20s │ %-15s │  Time  │    BPM │ %-15s │ Year │ %-5s\n",
+	printf("     ID | %-40s | %-25s | %-20s | %-15s |  Time  |    BPM | %-15s | Year | %-5s\n",
 	       "Title", "Artist", "Album", "Genre", "Label", "Key");
 	print_bar();
 }
@@ -263,7 +263,7 @@ static void cmd_playlists(const pdb_db_t *db)
 	for (size_t i = 0; i < db->num_playlist_nodes; i++) {
 		const pdb_playlist_node_t *node = &db->playlist_nodes[i];
 		const char *type = node->is_folder ? "[folder]" : "[list]  ";
-		printf("  %s %5u │ parent %-5u │ %s\n",
+		printf("  %s %5u | parent %-5u | %s\n",
 		       type, node->id, node->parent_id,
 		       node->name ? node->name : "(unnamed)");
 	}
@@ -455,7 +455,7 @@ static void cmd_history(const pdb_db_t *db)
 				count++;
 		}
 
-		printf("  %5u │ %-35s │ %u tracks\n",
+		printf("  %5u | %-35s | %u tracks\n",
 		       hp->id,
 		       hp->name ? hp->name : "(unnamed)",
 		       count);

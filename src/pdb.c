@@ -601,11 +601,12 @@ static int parse_playlist_row(const uint8_t *r, dyn_array_t *arr)
 
 	memset(&n, 0, sizeof n);
 	n.parent_id = u32le(r + 0x00);
-	n.is_folder  = r[0x04];
-	/* 3 unknown bytes */
-	n.id         = u32le(r + 0x08);
-	/* 4 unknown bytes */
-	n.name       = pdb_decode_string(r, u16le(r + 0x10));
+	/* u32 unknown at 0x04 */
+	/* u32 sort_order at 0x08 */
+	n.id         = u32le(r + 0x0c);  /* Fixed: ID at 0x0c (12), not 0x08 */
+	/* u32 raw_is_folder at 0x10 */
+	n.is_folder  = (u32le(r + 0x10) != 0);  /* Fixed: read as u32, not u8 at 0x04 */
+	n.name       = pdb_decode_string(r, 20);  /* Fixed: string IS at offset 20, not pointed to */
 
 	if (dyn_push(arr, &n) != 0) {
 		free(n.name);
