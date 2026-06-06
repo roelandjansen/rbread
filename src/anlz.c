@@ -11,7 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
-#include <math.h>
+#include <wchar.h>
+#include <locale.h>
 #include <iconv.h>
 
 //
@@ -241,8 +242,8 @@ anlz_file_t *anlz_open(const char *path)
 	FILE *f = fopen(path, "rb");
 
 	if (!f) {
-		fprintf(stderr, "anlz_open: cannot open '%s': %s\n",
-		        path, strerror(errno));
+		fwprintf(stderr, L"anlz_open: cannot open '%s': %s\n",
+		         path, strerror(errno));
 		return NULL;
 	}
 
@@ -251,7 +252,7 @@ anlz_file_t *anlz_open(const char *path)
 	rewind(f);
 
 	if (flen < (long)sizeof(anlz_file_header_t)) {
-		fprintf(stderr, "anlz_open: file too small\n");
+		fwprintf(stderr, L"anlz_open: file too small\n");
 		fclose(f);
 		return NULL;
 	}
@@ -273,7 +274,7 @@ anlz_file_t *anlz_open(const char *path)
 	}
 
 	if ((long)fread(anlz->data, 1, flen, f) != flen) {
-		fprintf(stderr, "anlz_open: short read\n");
+		fwprintf(stderr, L"anlz_open: short read\n");
 		free(anlz->data);
 		free(anlz);
 		fclose(f);
@@ -283,7 +284,7 @@ anlz_file_t *anlz_open(const char *path)
 	fclose(f);
 
 	if (memcmp(anlz->data, ANLZ_FILE_MAGIC, 4) != 0) {
-		fprintf(stderr, "anlz_open: bad magic in '%s'\n", path);
+		fwprintf(stderr, L"anlz_open: bad magic in '%s'\n", path);
 		free(anlz->data);
 		free(anlz);
 		return NULL;
