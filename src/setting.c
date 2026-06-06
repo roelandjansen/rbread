@@ -41,11 +41,14 @@ static void copy_string_field(char *dst, const uint8_t *src)
 
 /*
  * Infer the file type from the brand string.
- * DEVSETTING.DAT  → "PIONEER DJ"
- * DJMMYSETTING.DAT → "PioneerDJ"
- * MYSETTING.DAT and MYSETTING2.DAT both use "PIONEER"; len_data
- * distinguishes them (MYSETTING2 has a 0x00 preamble at byte 0 of
- * the body, but we use len_data as the primary discriminator).
+ *
+ * CDJ-900NXS generation: brand = "PIONEER"
+ * CDJ-3000 generation:   brand = "AlphaThe"
+ * DJMMYSETTING.DAT:      brand = "PioneerDJ"
+ * DEVSETTING.DAT:        brand = "PIONEER DJ"
+ *
+ * MYSETTING vs MYSETTING2 cannot be distinguished by brand alone; the
+ * caller overrides using the filename.
  */
 static setting_type_t infer_type(const char *brand, uint32_t len_data)
 {
@@ -55,16 +58,7 @@ static setting_type_t infer_type(const char *brand, uint32_t len_data)
 	if (strcmp(brand, "PioneerDJ") == 0)
 		return SETTING_TYPE_DJMMYSETTING;
 
-	if (strcmp(brand, "PIONEER") == 0) {
-		/*
-		 * Both MYSETTING variants use "PIONEER".
-		 * MYSETTING.DAT  data body = 40 bytes (0x28), preamble[0]=0x78.
-		 * MYSETTING2.DAT data body = 40 bytes (0x28), preamble[0]=0x81.
-		 * Discriminate on len_data; both are 40, so we rely on the
-		 * caller passing the filename — but we only have the brand here.
-		 * Use len_data=40 as MYSETTING; the caller overrides to
-		 * MYSETTING2 when the filename matches.
-		 */
+	if (strcmp(brand, "PIONEER") == 0 || strcmp(brand, "AlphaThe") == 0) {
 		if (len_data == 40)
 			return SETTING_TYPE_MYSETTING;
 	}
@@ -394,6 +388,20 @@ static const char *fader_curve_long(uint8_t v)
 	}
 }
 
+/*
+ * needle_lock and phase_meter use 0x80/0x81 on CDJ-900NXS but
+ * 0x00/0x01 on CDJ-3000.  Normalise to a consistent off/on result.
+ */
+static const char *lock_field(uint8_t v)
+{
+	return (v == 0x81 || v == 0x01) ? "lock" : "unlock";
+}
+
+static const char *phase_meter_type(uint8_t v)
+{
+	return (v == 0x81 || v == 0x01) ? "type2" : "type1";
+}
+
 //
 // Dump body per type
 //
@@ -408,20 +416,23 @@ static void dump_mysetting(const setting_mysetting_t *m)
 	printf("  jog_ring_brightness   : %s\n",        jog_brightness(m->jog_ring_brightness));
 	printf("  jog_ring_indicator    : %s\n",        onoff(m->jog_ring_indicator));
 	printf("  slip_flashing         : %s\n",        onoff(m->slip_flashing));
-	printf("  disc_slot_illumination: %s\n",        jog_brightness(m->disc_slot_illumination));
-	printf("  eject_lock            : %s\n",        (m->eject_lock == 0x81) ? "lock" : "unlock");
+
+	if (m->disc_slot_illumination != 0x00)
+		printf("  disc_slot_illumination: %s\n",    jog_brightness(m->disc_slot_illumination));
+
+	printf("  eject_lock            : %s\n",        lock_field(m->eject_lock));
 	printf("  sync                  : %s\n",        onoff(m->sync));
 	printf("  play_mode             : %s\n",        (m->play_mode == 0x81) ? "single" : "continue");
 	printf("  quantize_beat_value   : %s\n",        quantize_beat(m->quantize_beat_value));
 	printf("  hotcue_autoload       : %s\n",        hotcue_autoload(m->hotcue_autoload));
 	printf("  hotcue_color          : %s\n",        onoff(m->hotcue_color));
-	printf("  needle_lock           : %s\n",        (m->needle_lock == 0x81) ? "lock" : "unlock");
+	printf("  needle_lock           : %s\n",        lock_field(m->needle_lock));
 	printf("  time_mode             : %s\n",        (m->time_mode == 0x81) ? "remain" : "elapsed");
 	printf("  jog_mode              : %s\n",        (m->jog_mode == 0x81) ? "vinyl" : "cdj");
 	printf("  auto_cue              : %s\n",        onoff(m->auto_cue));
 	printf("  master_tempo          : %s\n",        onoff(m->master_tempo));
 	printf("  tempo_range           : %s\n",        tempo_range(m->tempo_range));
-	printf("  phase_meter           : %s\n",        (m->phase_meter == 0x81) ? "type2" : "type1");
+	printf("  phase_meter           : %s\n",        phase_meter_type(m->phase_meter));
 }
 
 static void dump_mysetting2(const setting_mysetting2_t *m)
@@ -432,6 +443,10 @@ static void dump_mysetting2(const setting_mysetting2_t *m)
 	printf("  jog_lcd_brightness    : %s\n",  brightness5(m->jog_lcd_brightness));
 	printf("  waveform_divisions    : %s\n",
 	       (m->waveform_divisions == 0x81) ? "phrase" : "time scale");
+	printf("  key_display_format    : %s\n",
+	       (m->key_display_format == 0x81) ? "camelot" : "musical");
+	printf("  waveform_color        : %s\n",
+	       (m->waveform_color == 0x81) ? "rgb" : "blue");
 	printf("  waveform              : %s\n",
 	       (m->waveform == 0x81) ? "phase meter" : "waveform");
 	printf("  beat_jump_beat_value  : %s\n",  beat_jump_value(m->beat_jump_beat_value));
@@ -456,20 +471,51 @@ static void dump_djmmysetting(const setting_djmmysetting_t *m)
 	printf("  display_brightness       : %s\n", display_brightness_djm(m->display_brightness));
 	printf("  indicator_brightness     : %s\n", indicator_brightness(m->indicator_brightness));
 	printf("  channel_fader_curve_long : %s\n", fader_curve_long(m->channel_fader_curve_long));
+
+	/* Show extended fields if any are non-zero */
+	int has_ext = 0;
+	for (int i = 0; i < 5; i++) {
+		if (m->unknown_19[i] != 0x00) {
+			has_ext = 1;
+			break;
+		}
+	}
+	if (has_ext) {
+		printf("  extended (raw)           :");
+		for (int i = 0; i < 5; i++)
+			printf(" %02x", m->unknown_19[i]);
+		printf("\n");
+	}
 }
 
 static void dump_devsetting(const setting_devsetting_t *d)
 {
-	printf("  raw (hex):");
-
-	for (int i = 0; i < 32; i++) {
-		if (i % 16 == 0)
-			printf("\n    ");
-
-		printf("%02x ", d->raw[i]);
-	}
-
+	/* preamble: bytes 0..7 */
+	printf("  preamble (raw)    :");
+	for (int i = 0; i < 8; i++)
+		printf(" %02x", d->raw[i]);
 	printf("\n");
+
+	/* bytes 8..13: non-zero fields, meaning not yet documented */
+	printf("  fields [08..0d]   :");
+	for (int i = 8; i < 14; i++)
+		printf(" %02x", d->raw[i]);
+	printf("  (meaning unknown)\n");
+
+	/* bytes 14..31: show only if non-zero */
+	int has_tail = 0;
+	for (int i = 14; i < 32; i++) {
+		if (d->raw[i] != 0x00) {
+			has_tail = 1;
+			break;
+		}
+	}
+	if (has_tail) {
+		printf("  tail [0e..1f]     :");
+		for (int i = 14; i < 32; i++)
+			printf(" %02x", d->raw[i]);
+		printf("\n");
+	}
 }
 
 //
@@ -481,9 +527,11 @@ void setting_dump(const setting_t *s)
 	if (!s)
 		return;
 
-	printf("Setting file  : %s\n",  type_name(s->type));
+	printf("Setting file  : %s",   type_name(s->type));
+	if (s->software[0] != '\0')
+		printf("  (%s)", s->software);
+	printf("\n");
 	printf("  brand       : %s\n",  s->brand);
-	printf("  software    : %s\n",  s->software);
 	printf("  version     : %s\n",  s->version);
 	printf("  data length : %u bytes\n", s->len_data);
 	printf("\n");

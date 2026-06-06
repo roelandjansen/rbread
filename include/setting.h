@@ -13,7 +13,10 @@
  *
  * All multi-byte integers are little-endian.
  * All four files share the same 104-byte file header layout.
- * Enum values are offset from 0x80; see individual field comments.
+ *
+ * Enum values are offset from 0x80 for CDJ-900NXS-generation devices.
+ * CDJ-3000 (brand "AlphaThe") uses 0x00-based encoding for some fields;
+ * see per-field comments.  preamble[4] = 0x03 on CDJ-3000, 0x02 on 900NXS.
  */
 
 #ifndef SETTING_H
@@ -34,7 +37,11 @@ extern "C" {
  * Byte 0: combined length of the three string fields (always 0x60 = 96).
  * Bytes 1–3: always zero.  Together the four bytes form a LE uint32.
  * brand    [4 ..  35] — null-terminated ASCII, padded with spaces or NUL
- * software [36 ..  67] — null-terminated ASCII ("rekordbox" or device model)
+ *   Known values: "PIONEER" (CDJ-900NXS), "AlphaThe" (CDJ-3000/CDJ-3000X),
+ *                 "PioneerDJ" (DJMMYSETTING), "PIONEER DJ" (DEVSETTING)
+ * software [36 ..  67] — null-terminated ASCII (device model, e.g. "CDJ-3000")
+ *   Note: AlphaTheta did not update this string for the CDJ-3000X revision;
+ *   both CDJ-3000 and CDJ-3000X write "CDJ-3000" here.
  * version  [68 ..  99] — null-terminated ASCII version string
  * len_data [100.. 103] — LE uint32: byte length of the data body that follows
  *
@@ -53,46 +60,53 @@ extern "C" {
 
 typedef struct {
 	/*
-	 * Bytes 0–7: preamble, typically 78 56 34 12 02 00 00 00.
-	 * Byte 0 appears to be a format/generation tag.
+	 * Bytes 0–7: preamble.
+	 *   [0..3] = 78 56 34 12 (magic)
+	 *   [4]    = 0x02 (CDJ-900NXS generation) or 0x03 (CDJ-3000)
+	 *   [5..7] = 00 00 00
 	 */
 	uint8_t  preamble[8];
 
 	/*
-	 * on_air_display: 0x80=off  0x81=on
-	 * lcd_brightness: 0x81=1 … 0x85=5
-	 * quantize:       0x80=off  0x81=on
-	 * auto_cue_level: 0x80=−36dB … 0x87=−78dB  0x88=memory
-	 * language:       0x80=english … 0x92=turkish  (see SETTING_LANG_*)
-	 * unknown_0e:     typically 0x00
-	 * jog_ring_brightness: 0x80=off  0x81=dark  0x82=bright
-	 * jog_ring_indicator:  0x80=off  0x81=on
-	 * slip_flashing:       0x80=off  0x81=on
-	 * unknown_11–13:  typically 0x00
+	 * on_air_display:  0x80=off  0x81=on
+	 * lcd_brightness:  0x81=1 … 0x85=5
+	 * quantize:        0x80=off  0x81=on
+	 * auto_cue_level:  0x80=−36dB … 0x87=−78dB  0x88=memory
+	 * language:        0x80=english … 0x92=turkish  (see language() decoder)
+	 * unknown_0d:      typically 0x00
+	 * jog_ring_brightness:  0x80=off  0x81=dark  0x82=bright
+	 * jog_ring_indicator:   0x80=off  0x81=on
+	 * slip_flashing:        0x80=off  0x81=on
+	 * unknown_11[3]:   typically 0x00
 	 * disc_slot_illumination: 0x80=off  0x81=dark  0x82=bright
-	 * eject_lock:     0x80=unlock  0x81=lock
-	 * sync:           0x80=off  0x81=on
-	 * play_mode:      0x80=continue  0x81=single
+	 *   CDJ-3000 has no disc slot; this field is always 0x00.
+	 * eject_lock:      0x80=unlock  0x81=lock
+	 * sync:            0x80=off  0x81=on
+	 * play_mode:       0x80=continue  0x81=single
 	 * quantize_beat_value: 0x80=1  0x81=1/2  0x82=1/4  0x83=1/8
 	 * hotcue_autoload: 0x80=off  0x81=on  0x83=rekordbox
-	 * hotcue_color:   0x80=off  0x81=on
-	 * unknown_18–19:  always 0x00
-	 * needle_lock:    0x80=unlock  0x81=lock
-	 * unknown_1a–1b:  always 0x00
-	 * time_mode:      0x80=elapsed  0x81=remain
-	 * jog_mode:       0x80=cdj  0x81=vinyl
-	 * auto_cue:       0x80=off  0x81=on
-	 * master_tempo:   0x80=off  0x81=on
-	 * tempo_range:    0x80=±6%  0x81=±10%  0x82=±16%  0x83=wide
-	 * phase_meter:    0x80=type1  0x81=type2
-	 * unknown_22–23:  always 0x00
+	 * hotcue_color:    0x80=off  0x81=on
+	 * unknown_1b[2]:   always 0x00
+	 * needle_lock:
+	 *   CDJ-900NXS: 0x80=unlock  0x81=lock
+	 *   CDJ-3000:   0x00=unlock  0x01=lock
+	 * unknown_1e[2]:   always 0x00
+	 * time_mode:       0x80=elapsed  0x81=remain
+	 * jog_mode:        0x80=cdj  0x81=vinyl
+	 * auto_cue:        0x80=off  0x81=on
+	 * master_tempo:    0x80=off  0x81=on
+	 * tempo_range:     0x80=±6%  0x81=±10%  0x82=±16%  0x83=wide
+	 * phase_meter:
+	 *   CDJ-900NXS: 0x80=type1  0x81=type2
+	 *   CDJ-3000:   0x00=type1  0x01=type2
+	 * unknown_26[2]:   always 0x00
 	 */
 	uint8_t  on_air_display;
 	uint8_t  lcd_brightness;
 	uint8_t  quantize;
 	uint8_t  auto_cue_level;
 	uint8_t  language;
-	uint8_t  unknown_0e;
+	uint8_t  unknown_0d;
 	uint8_t  jog_ring_brightness;
 	uint8_t  jog_ring_indicator;
 	uint8_t  slip_flashing;
@@ -104,16 +118,16 @@ typedef struct {
 	uint8_t  quantize_beat_value;
 	uint8_t  hotcue_autoload;
 	uint8_t  hotcue_color;
-	uint8_t  unknown_18[2];
+	uint8_t  unknown_1b[2];
 	uint8_t  needle_lock;
-	uint8_t  unknown_1a[2];
+	uint8_t  unknown_1e[2];
 	uint8_t  time_mode;
 	uint8_t  jog_mode;
 	uint8_t  auto_cue;
 	uint8_t  master_tempo;
 	uint8_t  tempo_range;
 	uint8_t  phase_meter;
-	uint8_t  unknown_22[2];
+	uint8_t  unknown_26[2];
 } __attribute__((packed)) setting_mysetting_t;
 
 //
@@ -122,24 +136,32 @@ typedef struct {
 
 typedef struct {
 	/*
-	 * vinyl_speed_adjust: 0x80=touch+release  0x81=touch  0x82=release
-	 * jog_display_mode:   0x80=auto  0x81=info  0x82=simple  0x83=artwork
+	 * No preamble; body starts directly with settings.
+	 *
+	 * vinyl_speed_adjust:    0x80=touch+release  0x81=touch  0x82=release
+	 * jog_display_mode:      0x80=auto  0x81=info  0x82=simple  0x83=artwork
 	 * pad_button_brightness: 0x81=1  0x82=2  0x83=3  0x84=4
-	 * jog_lcd_brightness: 0x81=1 … 0x85=5
-	 * waveform_divisions: 0x80=time_scale  0x81=phrase
-	 * unknown_05–09:  always 0x00
-	 * waveform:       0x80=waveform  0x81=phase_meter
-	 * unknown_0b:     typically 0x81
-	 * beat_jump_beat_value: 0x80=½  0x81=1  0x82=2  0x83=4
-	 *                       0x84=8  0x85=16  0x86=32  0x87=64
-	 * unknown_0d–27:  always 0x00
+	 * jog_lcd_brightness:    0x81=1 … 0x85=5
+	 * waveform_divisions:    0x80=time_scale  0x81=phrase
+	 * key_display_format:    0x80=musical  0x81=camelot
+	 *   CDJ-3000 only; 0x00 on CDJ-900NXS (field did not exist).
+	 * waveform_color:        0x80=blue  0x81=rgb
+	 *   CDJ-3000 only; 0x00 on CDJ-900NXS (field did not exist).
+	 * unknown_07[3]:         always 0x00
+	 * waveform:              0x80=waveform  0x81=phase_meter
+	 * unknown_0b:            0x00 on CDJ-3000; 0x81 on CDJ-900NXS
+	 * beat_jump_beat_value:  0x80=½  0x81=1  0x82=2  0x83=4
+	 *                        0x84=8  0x85=16  0x86=32  0x87=64
+	 * unknown_0d[19]:        always 0x00
 	 */
 	uint8_t  vinyl_speed_adjust;
 	uint8_t  jog_display_mode;
 	uint8_t  pad_button_brightness;
 	uint8_t  jog_lcd_brightness;
 	uint8_t  waveform_divisions;
-	uint8_t  unknown_05[5];
+	uint8_t  key_display_format;
+	uint8_t  waveform_color;
+	uint8_t  unknown_07[3];
 	uint8_t  waveform;
 	uint8_t  unknown_0b;
 	uint8_t  beat_jump_beat_value;
@@ -154,20 +176,21 @@ typedef struct {
 	/*
 	 * Bytes 0–11: preamble, typically 78 56 34 12 01 00 00 00 20 00 00 00.
 	 *
-	 * channel_fader_curve:  0x80=steep_top  0x81=linear  0x82=steep_bottom
-	 * cross_fader_curve:    0x80=constant   0x81=slow_cut  0x82=fast_cut
-	 * headphones_pre_eq:    0x80=post_eq    0x81=pre_eq
-	 * headphones_mono_split: 0x80=stereo    0x81=mono_split
-	 * beat_fx_quantize:     0x80=off        0x81=on
-	 * mic_low_cut:          0x80=off        0x81=on
-	 * talk_over_mode:       0x80=advanced   0x81=normal
-	 * talk_over_level:      0x80=−24dB  0x81=−18dB  0x82=−12dB  0x83=−6dB
-	 * midi_channel:         0x80=1 … 0x8F=16
-	 * midi_button_type:     0x80=toggle  0x81=trigger
-	 * display_brightness:   0x80=white  0x81=1 … 0x85=5
-	 * indicator_brightness: 0x80=1  0x81=2  0x82=3
-	 * channel_fader_curve_long: 0x80=exponential  0x81=smooth  0x82=linear
-	 * unknown_19–33:  always 0x00
+	 * channel_fader_curve:       0x80=steep_top  0x81=linear  0x82=steep_bottom
+	 * cross_fader_curve:         0x80=constant   0x81=slow_cut  0x82=fast_cut
+	 * headphones_pre_eq:         0x80=post_eq    0x81=pre_eq
+	 * headphones_mono_split:     0x80=stereo     0x81=mono_split
+	 * beat_fx_quantize:          0x80=off        0x81=on
+	 * mic_low_cut:               0x80=off        0x81=on
+	 * talk_over_mode:            0x80=advanced   0x81=normal
+	 * talk_over_level:           0x80=−24dB  0x81=−18dB  0x82=−12dB  0x83=−6dB
+	 * midi_channel:              0x80=1 … 0x8F=16
+	 * midi_button_type:          0x80=toggle  0x81=trigger
+	 * display_brightness:        0x80=white  0x81=1 … 0x85=5
+	 * indicator_brightness:      0x80=1  0x81=2  0x82=3
+	 * channel_fader_curve_long:  0x80=exponential  0x81=smooth  0x82=linear
+	 * unknown_19[5]:             non-zero on DJM-A9/DJM-900NXS2; meaning unknown
+	 * unknown_1e[18]:            always 0x00
 	 */
 	uint8_t  preamble[12];
 	uint8_t  channel_fader_curve;
@@ -183,16 +206,28 @@ typedef struct {
 	uint8_t  display_brightness;
 	uint8_t  indicator_brightness;
 	uint8_t  channel_fader_curve_long;
-	uint8_t  unknown_19[27];
+	uint8_t  unknown_19[5];
+	uint8_t  unknown_1e[18];
 } __attribute__((packed)) setting_djmmysetting_t;
 
 //
 // DEVSETTING.DAT data body — device/firmware settings (32 bytes)
 //
-// The internal layout is not fully documented; raw bytes are preserved.
-//
 
 typedef struct {
+	/*
+	 * Bytes 0–7: preamble, typically 78 56 34 12 01 00 00 00.
+	 * Bytes 8–13: non-zero fields; meaning not fully documented.
+	 *   [8]  = 0x01..0x03: unknown
+	 *   [9]  = 0x01..0x03: unknown
+	 *   [10] = 0x01..0x03: unknown
+	 *   [11] = 0x01: unknown boolean
+	 *   [12] = 0x01: unknown boolean
+	 *   [13] = 0x01: unknown boolean
+	 * Bytes 14–31: always 0x00.
+	 *
+	 * Raw bytes are preserved for forward-compatibility.
+	 */
 	uint8_t  raw[32];
 } __attribute__((packed)) setting_devsetting_t;
 
