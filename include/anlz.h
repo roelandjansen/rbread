@@ -31,7 +31,7 @@ extern "C" {
 // Section type codes (4-byte ASCII)
 //
 
-#define ANLZ_TAG_BEAT_GRID        "PBPM"  /* beat grid data */
+#define ANLZ_TAG_BEAT_GRID        "PQTZ"  /* beat grid data */
 #define ANLZ_TAG_CUE_LIST         "PCOB"  /* cue points and loops (v1) */
 #define ANLZ_TAG_CUE_LIST_EXT     "PCO2"  /* cue points and loops (v2, Nexus 2) */
 #define ANLZ_TAG_PATH             "PPTH"  /* file path of the audio track */
@@ -100,14 +100,16 @@ typedef struct __attribute__((packed)) {
 
 typedef struct __attribute__((packed)) {
 	char     tag[4];            /* "PCPT" */
-	uint32_t len_header;
-	uint32_t len_entry;
-	uint8_t  hot_cue;           /* 0 = memory cue; 1–8 = hot cue slot A–H */
-	uint8_t  type;              /* anlz_cue_type_t */
-	uint8_t  unknown0[2];
-	uint32_t time_ms;           /* position in milliseconds */
-	uint32_t loop_time_ms;      /* loop out point, 0xffffffff if not a loop */
-	uint8_t  unknown1[16];
+	uint32_t len_header;        /* +4,  = 28 */
+	uint32_t len_entry;         /* +8,  = 56 */
+	uint8_t  unknown0[3];       /* +12 */
+	uint8_t  hot_cue;           /* +15: 0 = memory cue; 1–8 = hot cue slot A–H */
+	uint32_t unknown1;          /* +16 */
+	uint32_t unknown2;          /* +20 */
+	uint32_t loop_time_ms;      /* +24: 0xffffffff if not a loop */
+	uint32_t unknown3;          /* +28: color/flags */
+	uint32_t time_ms;           /* +32: position in milliseconds */
+	uint8_t  unknown4[20];      /* +36 */
 } anlz_cue_entry_t;
 
 //

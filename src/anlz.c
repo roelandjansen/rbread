@@ -19,14 +19,14 @@
 // Internal helpers
 //
 
-static uint16_t u16le(const uint8_t *p)
+static uint16_t u16be(const uint8_t *p)
 {
-	return (uint16_t)(p[0] | (p[1] << 8));
+	return (uint16_t)((p[0] << 8) | p[1]);
 }
 
-static uint32_t u32le(const uint8_t *p)
+static uint32_t u32be(const uint8_t *p)
 {
-	return (uint32_t)(p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24));
+	return (uint32_t)((p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]);
 }
 
 /*
@@ -67,13 +67,13 @@ static void walk_sections(const uint8_t *data, size_t data_len,
                            section_cb_t cb, void *userdata)
 {
 	const anlz_file_header_t *fhdr = (const anlz_file_header_t *)data;
-	size_t pos = fhdr->len_header;
+	size_t pos = u32be((const uint8_t *)&fhdr->len_header);
 
 	while (pos + sizeof(anlz_section_header_t) <= data_len) {
 		const anlz_section_header_t *shdr =
 			(const anlz_section_header_t *)(data + pos);
-		uint32_t len_tag    = u32le((const uint8_t *)&shdr->len_tag);
-		uint32_t len_header = u32le((const uint8_t *)&shdr->len_header);
+		uint32_t len_tag    = u32be((const uint8_t *)&shdr->len_tag);
+		uint32_t len_header = u32be((const uint8_t *)&shdr->len_header);
 
 		if (len_tag < len_header || pos + len_tag > data_len)
 			break;
@@ -103,14 +103,8 @@ static int cb_section(const uint8_t *hdr, const uint8_t *body,
 	const char  *tag  = (const char *)hdr;  /* first 4 bytes */
 
 	/* Beat grid */
-	if (memcmp(tag, ANLZ_TAG_BEAT_GRID, 4) == 0 && body_len >= 16) {
-		const anlz_beat_grid_body_t *bg = (const anlz_beat_grid_body_t *)body;
-		uint32_t num = u32le((const uint8_t *)&bg->num_beats);
-		size_t   avail = (body_len - sizeof(anlz_beat_grid_body_t))
-		                 / sizeof(anlz_beat_t);
-
-		if (num > avail)
-			num = (uint32_t)avail;
+	if (memcmp(tag, ANLZ_TAG_BEAT_GRID, 4) == 0 && body_len >= 8) {
+		uint32_t num = (uint32_t)(body_len / sizeof(anlz_beat_t));
 
 		anlz->beats     = malloc(num * sizeof(anlz_beat_t));
 		anlz->num_beats = 0;
@@ -118,13 +112,12 @@ static int cb_section(const uint8_t *hdr, const uint8_t *body,
 		if (!anlz->beats)
 			return 0;
 
-		const anlz_beat_t *src =
-			(const anlz_beat_t *)(body + sizeof(anlz_beat_grid_body_t));
+		const anlz_beat_t *src = (const anlz_beat_t *)body;
 
 		for (uint32_t i = 0; i < num; i++) {
-			anlz->beats[i].beat_within_bar = u16le((const uint8_t *)&src[i].beat_within_bar);
-			anlz->beats[i].tempo_bpm100    = u16le((const uint8_t *)&src[i].tempo_bpm100);
-			anlz->beats[i].time_ms         = u32le((const uint8_t *)&src[i].time_ms);
+			anlz->beats[i].beat_within_bar = u16be((const uint8_t *)&src[i].beat_within_bar);
+			anlz->beats[i].tempo_bpm100    = u16be((const uint8_t *)&src[i].tempo_bpm100);
+			anlz->beats[i].time_ms         = u32be((const uint8_t *)&src[i].time_ms);
 			anlz->num_beats++;
 		}
 
@@ -142,17 +135,19 @@ static int cb_section(const uint8_t *hdr, const uint8_t *body,
 
 	/* Cue list v1 */
 	if (memcmp(tag, ANLZ_TAG_CUE_LIST, 4) == 0 && body_len >= 4) {
-		uint32_t num_cues = u32le(body);
-		size_t   off      = 4;
+		size_t off = 0;
 
-		for (uint32_t i = 0; i < num_cues && off + 4 <= body_len; i++) {
+		while (off + sizeof(anlz_cue_entry_t) <= body_len) {
 			const anlz_cue_entry_t *ce =
 				(const anlz_cue_entry_t *)(body + off);
 
 			if (memcmp(ce->tag, "PCPT", 4) != 0)
 				break;
 
-			uint32_t entry_len = u32le((const uint8_t *)&ce->len_entry);
+			uint32_t entry_len = u32be((const uint8_t *)&ce->len_entry);
+
+			if (entry_len < sizeof(anlz_cue_entry_t) || off + entry_len > body_len)
+				break;
 
 			anlz->cues = realloc(anlz->cues,
 			                     (anlz->num_cues + 1) * sizeof(anlz_cue_t));
@@ -163,9 +158,9 @@ static int cb_section(const uint8_t *hdr, const uint8_t *body,
 			anlz_cue_t *c = &anlz->cues[anlz->num_cues++];
 			memset(c, 0, sizeof *c);
 			c->hot_cue      = ce->hot_cue;
-			c->type         = ce->type;
-			c->time_ms      = u32le((const uint8_t *)&ce->time_ms);
-			c->loop_time_ms = u32le((const uint8_t *)&ce->loop_time_ms);
+			c->type         = ce->hot_cue ? ANLZ_CUE_HOT : ANLZ_CUE_MEMORY;
+			c->time_ms      = u32be((const uint8_t *)&ce->time_ms);
+			c->loop_time_ms = u32be((const uint8_t *)&ce->loop_time_ms);
 			c->comment      = NULL;
 
 			off += entry_len;
@@ -176,17 +171,19 @@ static int cb_section(const uint8_t *hdr, const uint8_t *body,
 
 	/* Cue list v2 (extended, Nexus 2+) */
 	if (memcmp(tag, ANLZ_TAG_CUE_LIST_EXT, 4) == 0 && body_len >= 4) {
-		uint32_t num_cues = u32le(body);
-		size_t   off      = 4;
+		size_t off = 0;
 
-		for (uint32_t i = 0; i < num_cues && off + 4 <= body_len; i++) {
+		while (off + sizeof(anlz_cue_entry_ext_t) <= body_len) {
 			const anlz_cue_entry_ext_t *ce =
 				(const anlz_cue_entry_ext_t *)(body + off);
 
 			if (memcmp(ce->tag, "PCP2", 4) != 0)
 				break;
 
-			uint32_t entry_len = u32le((const uint8_t *)&ce->len_entry);
+			uint32_t entry_len = u32be((const uint8_t *)&ce->len_entry);
+
+			if (entry_len < sizeof(anlz_cue_entry_ext_t) || off + entry_len > body_len)
+				break;
 
 			anlz->cues = realloc(anlz->cues,
 			                     (anlz->num_cues + 1) * sizeof(anlz_cue_t));
@@ -198,13 +195,13 @@ static int cb_section(const uint8_t *hdr, const uint8_t *body,
 			memset(c, 0, sizeof *c);
 			c->hot_cue      = ce->hot_cue;
 			c->type         = ce->type;
-			c->time_ms      = u32le((const uint8_t *)&ce->time_ms);
-			c->loop_time_ms = u32le((const uint8_t *)&ce->loop_time_ms);
+			c->time_ms      = u32be((const uint8_t *)&ce->time_ms);
+			c->loop_time_ms = u32be((const uint8_t *)&ce->loop_time_ms);
 			c->color_r      = ce->color_r;
 			c->color_g      = ce->color_g;
 			c->color_b      = ce->color_b;
 
-			uint16_t len_comment = u16le((const uint8_t *)&ce->len_comment);
+			uint16_t len_comment = u16be((const uint8_t *)&ce->len_comment);
 
 			if (len_comment > 0 && off + sizeof(*ce) + len_comment <= body_len) {
 				c->comment = decode_utf16le(

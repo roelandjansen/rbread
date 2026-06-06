@@ -319,6 +319,41 @@ static void print_track_header(void)
 	print_bar();
 }
 
+static void print_playlist_header(void)
+{
+	printf("  Seq |  ID   | %-40s | %-25s | %-20s | %-15s |  Time  |    BPM | %-15s | Year | %-5s | kHz\n",
+	       "Title", "Artist", "Album", "Genre", "Label", "Key");
+	print_bar();
+}
+
+static void print_playlist_track_oneline(const pdb_db_t *db, const pdb_track_t *t, uint32_t seq)
+{
+	const pdb_artist_t *artist = pdb_find_artist(db, t->artist_id);
+	const pdb_album_t  *album  = pdb_find_album(db, t->album_id);
+	const pdb_genre_t  *genre  = pdb_find_genre(db, t->genre_id);
+	const pdb_label_t  *label  = pdb_find_label(db, t->label_id);
+	const pdb_key_t    *key    = pdb_find_key(db, t->key_id);
+
+	char sr[16];
+	fmt_sample_rate(t->sample_rate, sr, sizeof sr);
+
+	printf("  %3u | %5u | ", seq, t->id);
+	print_utf8_col(t->title ? t->title : "(no title)",            40);
+	printf(" | ");
+	print_utf8_col(artist && artist->name ? artist->name : "",    25);
+	printf(" | ");
+	print_utf8_col(album && album->name ? album->name : "",       20);
+	printf(" | ");
+	print_utf8_col(genre && genre->name ? genre->name : "",       15);
+	printf(" | %3u:%02u | %6.2f | ",
+	       t->duration_sec / 60, t->duration_sec % 60,
+	       (float)t->bpm / 100.0f);
+	print_utf8_col(label && label->name ? label->name : "",       15);
+	printf(" | %4u | ", t->year);
+	print_utf8_col(key && key->name ? key->name : "",              5);
+	printf(" | %-4s\n", sr);
+}
+
 //
 // Subcommand: summary
 //
@@ -438,6 +473,15 @@ static void cmd_playlists(const pdb_db_t *db)
 // Subcommand: single track with ANLZ
 //
 
+static int cmp_cue_time(const void *a, const void *b)
+{
+	const anlz_cue_t *ca = (const anlz_cue_t *)a;
+	const anlz_cue_t *cb = (const anlz_cue_t *)b;
+	if (ca->time_ms < cb->time_ms) return -1;
+	if (ca->time_ms > cb->time_ms) return  1;
+	return 0;
+}
+
 static void cmd_track(const pdb_db_t *db, const rbx_paths_t *paths, uint32_t id)
 {
 	const pdb_track_t *t = pdb_find_track(db, id);
@@ -491,6 +535,41 @@ static void cmd_track(const pdb_db_t *db, const rbx_paths_t *paths, uint32_t id)
 		anlz_file_t *anlz = anlz_open(anlz_path);
 
 		if (anlz) {
+			/* also load .EXT for additional cues */
+			char ext_path[PATH_MAX_LEN];
+			snprintf(ext_path, sizeof ext_path, "%s", anlz_path);
+			char *dot = strrchr(ext_path, '.');
+			if (dot) {
+				strcpy(dot, ".EXT");
+				anlz_file_t *ext = anlz_open(ext_path);
+				if (ext && ext->num_cues > 0) {
+					anlz_cue_t *merged = realloc(anlz->cues,
+					    (anlz->num_cues + ext->num_cues) * sizeof(anlz_cue_t));
+					if (merged) {
+						anlz->cues = merged;
+						memcpy(anlz->cues + anlz->num_cues,
+						       ext->cues,
+						       ext->num_cues * sizeof(anlz_cue_t));
+						anlz->num_cues += ext->num_cues;
+					}
+				}
+				if (ext)
+					anlz_free(ext);
+			}
+
+			/* filter out invalid cues (time_ms beyond track duration) */
+			uint32_t max_ms = (t->duration_sec + 10) * 1000;
+			uint32_t valid  = 0;
+			for (uint32_t i = 0; i < anlz->num_cues; i++) {
+				if (anlz->cues[i].time_ms <= max_ms)
+					anlz->cues[valid++] = anlz->cues[i];
+			}
+			anlz->num_cues = valid;
+
+			/* sort cues by time_ms */
+			if (anlz->num_cues > 1)
+				qsort(anlz->cues, anlz->num_cues, sizeof(anlz_cue_t), cmp_cue_time);
+
 			print_bar();
 			printf("Analysis data\n");
 			print_bar();
@@ -541,24 +620,49 @@ static void cmd_track(const pdb_db_t *db, const rbx_paths_t *paths, uint32_t id)
 //
 
 typedef struct {
-	const pdb_db_t    *db;
-	const rbx_paths_t *paths;
-	uint32_t           n;
-} playlist_ctx_t;
+	uint32_t          entry_index;
+	const pdb_track_t *track;
+} playlist_entry_item_t;
 
-static int print_playlist_track(const pdb_track_t *t, uint32_t idx, void *userdata)
+static int cmp_playlist_entry(const void *a, const void *b)
 {
-	playlist_ctx_t *ctx = (playlist_ctx_t *)userdata;
-	(void)idx;
+	const playlist_entry_item_t *ea = (const playlist_entry_item_t *)a;
+	const playlist_entry_item_t *eb = (const playlist_entry_item_t *)b;
 
-	print_track_oneline(ctx->db, t);
-	ctx->n++;
+	if (ea->entry_index < eb->entry_index) return -1;
+	if (ea->entry_index > eb->entry_index) return  1;
+	return 0;
+}
+
+typedef struct {
+	playlist_entry_item_t *items;
+	size_t                 count;
+	size_t                 cap;
+} playlist_collect_ctx_t;
+
+static int collect_playlist_track(const pdb_track_t *t, uint32_t idx, void *userdata)
+{
+	playlist_collect_ctx_t *ctx = (playlist_collect_ctx_t *)userdata;
+
+	if (ctx->count >= ctx->cap) {
+		size_t new_cap = ctx->cap ? ctx->cap * 2 : 64;
+		playlist_entry_item_t *p = realloc(ctx->items, new_cap * sizeof *p);
+		if (!p)
+			return -1;
+		ctx->items = p;
+		ctx->cap   = new_cap;
+	}
+
+	ctx->items[ctx->count].entry_index = idx;
+	ctx->items[ctx->count].track       = t;
+	ctx->count++;
 	return 0;
 }
 
 static void cmd_playlist(const pdb_db_t *db, const rbx_paths_t *paths,
                          const char *name_or_id)
 {
+	(void)paths;
 	uint32_t target_id = 0;
 	int      found     = 0;
 	char    *endptr;
@@ -591,13 +695,22 @@ static void cmd_playlist(const pdb_db_t *db, const rbx_paths_t *paths,
 	}
 
 	print_bar();
-	print_track_header();
+	print_playlist_header();
 
-	playlist_ctx_t ctx = { db, paths, 0 };
-	pdb_walk_playlist_tracks(db, target_id, print_playlist_track, &ctx);
+	playlist_collect_ctx_t col = { NULL, 0, 0 };
+	pdb_walk_playlist_tracks(db, target_id, collect_playlist_track, &col);
 
+	if (col.items && col.count > 0) {
+		qsort(col.items, col.count, sizeof *col.items, cmp_playlist_entry);
+
+		for (size_t i = 0; i < col.count; i++)
+			print_playlist_track_oneline(db, col.items[i].track,
+			                             col.items[i].entry_index);
+	}
+
+	free(col.items);
 	print_bar();
-	printf("%u track(s)\n", ctx.n);
+	printf("%zu track(s)\n", col.count);
 }
 
 //
