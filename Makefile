@@ -42,4 +42,4 @@ uninstall:
 	@printf 'removed %s\n' $(BINDIR)/$(TARGET)
 
 clean:
-	rm -rf build $(TARGET)
+	rm -rf build $(TARGET) $(DIST_NAME)

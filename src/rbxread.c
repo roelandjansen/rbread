@@ -1203,15 +1203,33 @@ int main(int argc, char *argv[])
 	/* normal mode: discover paths from USB root */
 	rbx_paths_t paths;
 
+	static const char * const SUBCMDS[] = {
+		"tracks", "playlists", "playlist", "track",
+		"history", "search", "play", "settings", NULL
+	};
+
 	/*
-	 * If the supplied path does not exist, try to find a matching USB
-	 * volume under /run/media/$USER/.  A candidate is accepted when it
-	 * contains at least one of the known PDB paths.
+	 * If argv[1] is a known subcommand, or the supplied path does not
+	 * exist, try to find a matching USB volume under /run/media/$USER/.
+	 * A candidate is accepted when it contains at least one of the known
+	 * PDB paths.
+	 *
+	 * The subcommand check prevents a bare subcommand name (e.g. "tracks")
+	 * from being mistaken for a filesystem path when a same-named entry
+	 * happens to exist in the current working directory.
 	 */
 	const char *usb_root = argv[1];
 	char        auto_root[PATH_MAX_LEN] = "";
 
-	if (!path_exists(usb_root)) {
+	int argv1_is_subcmd = 0;
+	for (const char * const *s = SUBCMDS; *s; s++) {
+		if (strcmp(argv[1], *s) == 0) {
+			argv1_is_subcmd = 1;
+			break;
+		}
+	}
+
+	if (argv1_is_subcmd || !path_exists(usb_root)) {
 		const char *user = getenv("USER");
 
 		if (user && *user) {
@@ -1271,22 +1289,10 @@ int main(int argc, char *argv[])
 	 * If auto-discovery resolved the USB root and argv[1] matches a known
 	 * subcommand, treat argv[1] as the subcommand (USB root was implicit).
 	 * Otherwise argv[1] is the explicit USB root and argv[2] is the subcmd.
+	 *
+	 * argv1_is_subcmd was already determined above during auto-discovery
+	 * gating; reuse it here without re-evaluating.
 	 */
-	static const char * const SUBCMDS[] = {
-		"tracks", "playlists", "playlist", "track",
-		"history", "search", "play", "settings", NULL
-	};
-
-	int argv1_is_subcmd = 0;
-
-	if (usb_root == auto_root && auto_root[0] != '\0') {
-		for (const char * const *s = SUBCMDS; *s; s++) {
-			if (strcmp(argv[1], *s) == 0) {
-				argv1_is_subcmd = 1;
-				break;
-			}
-		}
-	}
 
 	const char *subcmd;
 	int         arg3_idx;   /* index of the first argument after subcmd */
