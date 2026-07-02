@@ -18,7 +18,8 @@
 
 static uint32_t u32le(const uint8_t *p)
 {
-	return (uint32_t)(p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24));
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
 /*

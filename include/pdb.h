@@ -340,7 +340,8 @@ const char *pdb_file_type_str(uint8_t file_type);
  * Decode a DeviceSQL string into a newly allocated C string.
  * Caller must free() the result. Returns NULL on failure.
  */
-char *pdb_decode_string(const uint8_t *base, uint16_t offset);
+char *pdb_decode_string(const uint8_t *base, uint16_t offset,
+                        const uint8_t *end);
 
 //
 // Playback

@@ -170,7 +170,7 @@ static void build_anlz_path(const rbx_paths_t *paths, const char *analyze_path,
 
 static void print_bar(void)
 {
-	printf("----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n");
+	printf("---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n");
 }
 
 /*
@@ -533,8 +533,11 @@ static void cmd_track(const pdb_db_t *db, const rbx_paths_t *paths, uint32_t id)
 			char ext_path[PATH_MAX_LEN];
 			snprintf(ext_path, sizeof ext_path, "%s", anlz_path);
 			char *dot = strrchr(ext_path, '.');
-			if (dot) {
-				strcpy(dot, ".EXT");
+			/* Need room for ".EXT" + NUL in place; the extension is
+			 * derived from an untrusted DB path, so verify the swap
+			 * cannot run off the end of the buffer. */
+			if (dot && (size_t)(dot - ext_path) + 5 <= sizeof ext_path) {
+				memcpy(dot, ".EXT", 5);
 				anlz_file_t *ext = anlz_open(ext_path);
 				if (ext && ext->num_cues > 0) {
 					anlz_cue_t *merged = realloc(anlz->cues,

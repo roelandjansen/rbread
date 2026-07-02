@@ -31,7 +31,18 @@ static uint16_t u16le(const uint8_t *p)
 
 static uint32_t u32le(const uint8_t *p)
 {
-	return (uint32_t)(p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24));
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/*
+ * Bounds guard for parsing untrusted row data: non-zero when [p, p+need)
+ * lies entirely within the buffer ending at [end).  All reads driven by
+ * length/offset fields from the file must be gated on this.
+ */
+static int room(const uint8_t *p, size_t need, const uint8_t *end)
+{
+	return p <= end && (size_t)(end - p) >= need;
 }
 
 /*
@@ -88,7 +99,8 @@ static uint32_t page_num_row_offsets(const uint8_t *page)
  * Returns number of rows processed.
  */
 static int page_iterate_rows(const uint8_t *page, uint32_t page_size,
-                             void (*callback)(const uint8_t *row, void *ctx),
+                             void (*callback)(const uint8_t *row,
+                                              const uint8_t *end, void *ctx),
                              void *ctx)
 {
 	uint32_t num_row_offsets = page_num_row_offsets(page);
@@ -133,7 +145,7 @@ static int page_iterate_rows(const uint8_t *page, uint32_t page_size,
 			if (row < page + 40 || row >= page + page_size - 40)
 				continue;
 			
-			callback(row, ctx);
+			callback(row, page + page_size, ctx);
 			rows_processed++;
 		}
 	}
@@ -151,19 +163,36 @@ static int page_iterate_rows(const uint8_t *page, uint32_t page_size,
  *   0x90 → UTF-16LE, next two bytes are length in bytes
  *   < 0x40 → the first byte IS the length, followed by ASCII data
  *
- * Returns a newly allocated UTF-8 string, or NULL on failure.
+ * [end] bounds the buffer: base+offset and every byte read from it must
+ * lie below [end].  Any offset or length field that would read past the
+ * bound yields an empty string rather than an out-of-bounds access.
+ *
+ * Returns a newly allocated UTF-8 string, or NULL on allocation failure.
  */
-char *pdb_decode_string(const uint8_t *base, uint16_t offset)
+char *pdb_decode_string(const uint8_t *base, uint16_t offset,
+                        const uint8_t *end)
 {
 	const uint8_t *p = base + offset;
-	uint8_t        enc = p[0];
+
+	/* Need at least the type byte. */
+	if (!room(p, 1, end))
+		return strdup("");
+
+	uint8_t enc = p[0];
 
 	if (enc == PDB_STR_ENC_EMPTY || enc == 0)
 		return strdup("");
 
 	if (enc == PDB_STR_ENC_SINGLE) {
+		if (!room(p, 2, end))
+			return strdup("");
+
 		uint8_t len = p[1];
-		char   *s   = malloc(len + 1);
+
+		if (!room(p + 2, len, end))
+			return strdup("");
+
+		char *s = malloc(len + 1);
 
 		if (!s)
 			return NULL;
@@ -174,12 +203,18 @@ char *pdb_decode_string(const uint8_t *base, uint16_t offset)
 	}
 
 	if (enc == PDB_STR_ENC_DOUBLE) {
+		if (!room(p, 3, end))
+			return strdup("");
+
 		uint16_t len_bytes = u16le(p + 1);
 		
 		/* Safety: len_bytes must be at least 4 (header size) */
-		if (len_bytes < 4) {
+		if (len_bytes < 4)
 			return strdup("");
-		}
+
+		/* Whole record (4-byte header + payload) must fit. */
+		if (!room(p, len_bytes, end))
+			return strdup("");
 		
 		const char *src    = (const char *)(p + 4);  /* Skip 4-byte header */
 		size_t      inlen  = len_bytes - 4;          /* Actual string length */
@@ -217,6 +252,9 @@ char *pdb_decode_string(const uint8_t *base, uint16_t offset)
 		if (len < 1)
 			return strdup("");
 		len--;  /* actual string length is one less */
+
+		if (!room(p + 1, len, end))
+			return strdup("");
 		
 		char *s = malloc(len + 1);
 		if (!s)
@@ -279,11 +317,20 @@ static int dyn_push(dyn_array_t *a, const void *elem)
  * Parse a track row at [r].
  * String offsets inside a track row are 16-bit, relative to row start.
  */
-static int parse_track_row(const uint8_t *r, dyn_array_t *out)
+static int parse_track_row(const uint8_t *r, const uint8_t *end,
+                           dyn_array_t *out)
 {
 	pdb_track_t    t;
 
 	memset(&t, 0, sizeof t);
+
+	/*
+	 * A well-formed track row carries the fixed-field block plus the
+	 * 21-entry offset table (ending at 0x5e + 21*2 = 0x88).  Anything
+	 * shorter is truncated/corrupt: skip it rather than read past [end).
+	 */
+	if (!room(r, 0x88, end))
+		return 0;
 
 	/*
 	 * String offset array at 0x5e contains 21 uint16_t offsets.
@@ -302,7 +349,7 @@ static int parse_track_row(const uint8_t *r, dyn_array_t *out)
 	
 	for (int i = 0; i < 21; i++) {
 		if (offsets[i] > 0x80 && offsets[i] < 0x600) {
-			strings[i] = pdb_decode_string(r, offsets[i]);
+			strings[i] = pdb_decode_string(r, offsets[i], end);
 		}
 		if (!strings[i]) {
 			strings[i] = strdup("");
@@ -328,11 +375,12 @@ static int parse_track_row(const uint8_t *r, dyn_array_t *out)
 	} else {
 		/* Fallback: search for /Contents/ path in row data */
 		t.file_path = strdup("");
-		for (int off = 0x100; off < 0x500; off++) {
+		for (int off = 0x100; off < 0x500 && room(r + off, 5, end); off++) {
 			if (r[off] == '/' && r[off+1] == 'C' && r[off+2] == 'o' && 
 			    r[off+3] == 'n' && r[off+4] == 't') {
 				int len = 0;
-				while (off + len < 0x600 && r[off + len] >= 0x20 && r[off + len] < 0x7f)
+				while (off + len < 0x600 && room(r + off + len, 1, end) &&
+				       r[off + len] >= 0x20 && r[off + len] < 0x7f)
 					len++;
 				free(t.file_path);
 				t.file_path = malloc(len + 1);
@@ -357,7 +405,7 @@ static int parse_track_row(const uint8_t *r, dyn_array_t *out)
 	} else {
 		/* Fallback: search for USBANLZ path */
 		t.analyze_path = strdup("");
-		for (int off = 0x80; off < 0x300; off++) {
+		for (int off = 0x80; off < 0x300 && room(r + off, 5, end); off++) {
 			if (r[off] == 'U' && r[off+1] == 'S' && r[off+2] == 'B' && 
 			    r[off+3] == 'A' && r[off+4] == 'N') {
 				/* Found USBANLZ, look for start of path */
@@ -370,7 +418,8 @@ static int parse_track_row(const uint8_t *r, dyn_array_t *out)
 					}
 				}
 				int len = 0;
-				while (start + len < 0x400 && r[start + len] >= 0x20 && r[start + len] < 0x7f)
+				while (start + len < 0x400 && room(r + start + len, 1, end) &&
+				       r[start + len] >= 0x20 && r[start + len] < 0x7f)
 					len++;
 				
 				/* Check if we need to prepend /PIONEER */
@@ -450,17 +499,18 @@ static int parse_track_row(const uint8_t *r, dyn_array_t *out)
 
 struct walk_ctx {
 	dyn_array_t *out;
-	int (*parser)(const uint8_t *row, dyn_array_t *out);
+	int (*parser)(const uint8_t *row, const uint8_t *end, dyn_array_t *out);
 };
 
-static void walk_row_callback(const uint8_t *row, void *ctx)
+static void walk_row_callback(const uint8_t *row, const uint8_t *end, void *ctx)
 {
 	struct walk_ctx *wc = (struct walk_ctx *)ctx;
-	wc->parser(row, wc->out);
+	wc->parser(row, end, wc->out);
 }
 
 static int walk_table(const pdb_db_t *db, uint32_t table_index,
-                       int (*parser)(const uint8_t *row, dyn_array_t *out),
+                       int (*parser)(const uint8_t *row, const uint8_t *end,
+                                     dyn_array_t *out),
                        dyn_array_t *out)
 {
 	const pdb_file_header_t *fhdr  = (const pdb_file_header_t *)db->data;
@@ -498,7 +548,7 @@ static int walk_table(const pdb_db_t *db, uint32_t table_index,
 // Per-table row parsers (new signature: receives row pointer directly)
 //
 
-static int parse_artist_row(const uint8_t *r, dyn_array_t *arr)
+static int parse_artist_row(const uint8_t *r, const uint8_t *end, dyn_array_t *arr)
 {
 	pdb_artist_t a;
 
@@ -518,7 +568,7 @@ static int parse_artist_row(const uint8_t *r, dyn_array_t *arr)
 		name_off = r[9];
 	}
 	
-	a.name = pdb_decode_string(r, name_off);
+	a.name = pdb_decode_string(r, name_off, end);
 
 	if (dyn_push(arr, &a) != 0) {
 		free(a.name);
@@ -527,14 +577,14 @@ static int parse_artist_row(const uint8_t *r, dyn_array_t *arr)
 	return 0;
 }
 
-static int parse_album_row(const uint8_t *r, dyn_array_t *arr)
+static int parse_album_row(const uint8_t *r, const uint8_t *end, dyn_array_t *arr)
 {
 	pdb_album_t  a;
 
 	memset(&a, 0, sizeof a);
 	a.artist_id = u32le(r + 0x00);
 	a.id        = u32le(r + 0x08);
-	a.name      = pdb_decode_string(r, u16le(r + 0x0e));
+	a.name      = pdb_decode_string(r, u16le(r + 0x0e), end);
 
 	if (dyn_push(arr, &a) != 0) {
 		free(a.name);
@@ -543,13 +593,13 @@ static int parse_album_row(const uint8_t *r, dyn_array_t *arr)
 	return 0;
 }
 
-static int parse_genre_row(const uint8_t *r, dyn_array_t *arr)
+static int parse_genre_row(const uint8_t *r, const uint8_t *end, dyn_array_t *arr)
 {
 	pdb_genre_t  g;
 
 	memset(&g, 0, sizeof g);
 	g.id   = u32le(r + 0x00);
-	g.name = pdb_decode_string(r, 4);  /* Fixed: string IS at offset 4, not pointed to */
+	g.name = pdb_decode_string(r, 4, end);  /* Fixed: string IS at offset 4, not pointed to */
 
 	if (dyn_push(arr, &g) != 0) {
 		free(g.name);
@@ -558,13 +608,13 @@ static int parse_genre_row(const uint8_t *r, dyn_array_t *arr)
 	return 0;
 }
 
-static int parse_label_row(const uint8_t *r, dyn_array_t *arr)
+static int parse_label_row(const uint8_t *r, const uint8_t *end, dyn_array_t *arr)
 {
 	pdb_label_t  l;
 
 	memset(&l, 0, sizeof l);
 	l.id   = u32le(r + 0x00);
-	l.name = pdb_decode_string(r, 4);  /* Fixed: string IS at offset 4 */
+	l.name = pdb_decode_string(r, 4, end);  /* Fixed: string IS at offset 4 */
 
 	if (dyn_push(arr, &l) != 0) {
 		free(l.name);
@@ -573,13 +623,13 @@ static int parse_label_row(const uint8_t *r, dyn_array_t *arr)
 	return 0;
 }
 
-static int parse_key_row(const uint8_t *r, dyn_array_t *arr)
+static int parse_key_row(const uint8_t *r, const uint8_t *end, dyn_array_t *arr)
 {
 	pdb_key_t    k;
 
 	memset(&k, 0, sizeof k);
 	k.id   = u32le(r + 0x00);
-	k.name = pdb_decode_string(r, 8);  /* Fixed: string IS at offset 8 (after id + id2) */
+	k.name = pdb_decode_string(r, 8, end);  /* Fixed: string IS at offset 8 (after id + id2) */
 
 	if (dyn_push(arr, &k) != 0) {
 		free(k.name);
@@ -588,13 +638,13 @@ static int parse_key_row(const uint8_t *r, dyn_array_t *arr)
 	return 0;
 }
 
-static int parse_artwork_row(const uint8_t *r, dyn_array_t *arr)
+static int parse_artwork_row(const uint8_t *r, const uint8_t *end, dyn_array_t *arr)
 {
 	pdb_artwork_t a;
 
 	memset(&a, 0, sizeof a);
 	a.id   = u32le(r + 0x00);
-	a.path = pdb_decode_string(r, u16le(r + 0x04));
+	a.path = pdb_decode_string(r, u16le(r + 0x04), end);
 
 	if (dyn_push(arr, &a) != 0) {
 		free(a.path);
@@ -603,7 +653,7 @@ static int parse_artwork_row(const uint8_t *r, dyn_array_t *arr)
 	return 0;
 }
 
-static int parse_playlist_row(const uint8_t *r, dyn_array_t *arr)
+static int parse_playlist_row(const uint8_t *r, const uint8_t *end, dyn_array_t *arr)
 {
 	pdb_playlist_node_t n;
 
@@ -614,7 +664,7 @@ static int parse_playlist_row(const uint8_t *r, dyn_array_t *arr)
 	n.id         = u32le(r + 0x0c);  /* Fixed: ID at 0x0c (12), not 0x08 */
 	/* u32 raw_is_folder at 0x10 */
 	n.is_folder  = (u32le(r + 0x10) != 0);  /* Fixed: read as u32, not u8 at 0x04 */
-	n.name       = pdb_decode_string(r, 20);  /* Fixed: string IS at offset 20, not pointed to */
+	n.name       = pdb_decode_string(r, 20, end);  /* Fixed: string IS at offset 20, not pointed to */
 
 	if (dyn_push(arr, &n) != 0) {
 		free(n.name);
@@ -623,8 +673,9 @@ static int parse_playlist_row(const uint8_t *r, dyn_array_t *arr)
 	return 0;
 }
 
-static int parse_playlist_entry_row(const uint8_t *r, dyn_array_t *arr)
+static int parse_playlist_entry_row(const uint8_t *r, const uint8_t *end, dyn_array_t *arr)
 {
+	(void)end;  /* fixed-field row only; no offset/length reads */
 	pdb_playlist_entry_t e;
 
 	memset(&e, 0, sizeof e);
@@ -634,13 +685,13 @@ static int parse_playlist_entry_row(const uint8_t *r, dyn_array_t *arr)
 	return dyn_push(arr, &e);
 }
 
-static int parse_history_playlist_row(const uint8_t *r, dyn_array_t *arr)
+static int parse_history_playlist_row(const uint8_t *r, const uint8_t *end, dyn_array_t *arr)
 {
 	pdb_history_playlist_t  h;
 
 	memset(&h, 0, sizeof h);
 	h.id   = u32le(r + 0x00);
-	h.name = pdb_decode_string(r, u16le(r + 0x04));
+	h.name = pdb_decode_string(r, u16le(r + 0x04), end);
 
 	if (dyn_push(arr, &h) != 0) {
 		free(h.name);
@@ -649,8 +700,9 @@ static int parse_history_playlist_row(const uint8_t *r, dyn_array_t *arr)
 	return 0;
 }
 
-static int parse_history_entry_row(const uint8_t *r, dyn_array_t *arr)
+static int parse_history_entry_row(const uint8_t *r, const uint8_t *end, dyn_array_t *arr)
 {
+	(void)end;  /* fixed-field row only; no offset/length reads */
 	pdb_history_entry_t  e;
 
 	memset(&e, 0, sizeof e);
@@ -739,6 +791,20 @@ pdb_db_t *pdb_open(const char *path)
 
 	if (db->page_size == 0 || db->page_size > 65536) {
 		fprintf(stderr, "pdb_open: implausible page size %u\n", db->page_size);
+		free(db->data);
+		free(db);
+		return NULL;
+	}
+
+	/*
+	 * num_tables is attacker-controlled: the table pointer array
+	 * (num_tables * 16 bytes, starting right after the 28-byte header)
+	 * must lie entirely within the mapped file, otherwise every
+	 * tptrs[i] access in find_table_index/walk_table reads out of bounds.
+	 */
+	if ((uint64_t)db->num_tables * sizeof(pdb_table_ptr_t) >
+	    db->data_len - sizeof(pdb_file_header_t)) {
+		fprintf(stderr, "pdb_open: implausible table count %u\n", db->num_tables);
 		free(db->data);
 		free(db);
 		return NULL;
@@ -1005,6 +1071,12 @@ int pdb_play_track(const char *USB_ROOT, const pdb_track_t *TRACK)
 	}
 
 	if (PID == 0) {
+		/*
+		 * execlp resolves "mplayer" via PATH; pin PATH to trusted
+		 * system directories first so a caller-controlled PATH cannot
+		 * redirect playback to an attacker-planted binary.
+		 */
+		setenv("PATH", "/usr/local/bin:/usr/bin:/bin", 1);
 		execlp("mplayer", "mplayer", "-quiet", FULL_PATH, (char *)NULL);
 		perror("execlp: mplayer");
 		_exit(127);
