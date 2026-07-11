@@ -1199,6 +1199,15 @@ static int export_one_playlist(const pdb_db_t *db, const char *ROOT,
 
 		int RC = copy_file(SRC, DST);
 
+		if (RC == 0 || RC == 1) {
+			const pdb_artist_t *A = pdb_find_artist(db, T->artist_id);
+
+			printf("  %s%s | %s\n",
+			       LEAF,
+			       RC == 1 ? " [skipped]" : "",
+			       A && A->name ? A->name : "");
+		}
+
 		if (RC == 0)
 			(*COPIED_OUT)++;
 		else if (RC == 1)
@@ -1349,6 +1358,15 @@ static void cmd_export_tracks(const pdb_db_t *db, const rbx_paths_t *paths,
 
 		int RC = copy_file(SRC, DST);
 
+		if (RC == 0 || RC == 1) {
+			const pdb_artist_t *A = pdb_find_artist(db, T->artist_id);
+
+			printf("  %s%s | %s\n",
+			       LEAF,
+			       RC == 1 ? " [skipped]" : "",
+			       A && A->name ? A->name : "");
+		}
+
 		if (RC == 0)
 			COPIED++;
 		else if (RC == 1)
@@ -1484,13 +1502,25 @@ static void export_track_by_id(const pdb_db_t *db, const char *ROOT,
 
 	build_src_path(ROOT, T->file_path, SRC, sizeof SRC);
 
-	if (path_join(DST, sizeof DST, DESTDIR,
-	              path_basename(T->file_path)) != 0) {
+	const char *LEAF = path_basename(T->file_path);
+
+	if (path_join(DST, sizeof DST, DESTDIR, LEAF) != 0) {
 		(*FAILED_OUT)++;
 		return;
 	}
 
 	int RC = copy_file(SRC, DST);
+
+	if (RC == 0 || RC == 1) {
+		const pdb_artist_t *A = pdb_find_artist(db, T->artist_id);
+
+		printf("  %5u | %s%s | %s -> %s\n",
+		       T->id,
+		       T->title ? T->title : "(no title)",
+		       RC == 1 ? " [skipped]" : "",
+		       A && A->name ? A->name : "",
+		       LEAF);
+	}
 
 	if (RC == 0)
 		(*COPIED_OUT)++;
