@@ -13,6 +13,10 @@
  *   rbxread <usb-root> history               list history playlists
  *   rbxread <usb-root> search <term>         search tracks by title/artist
  *   rbxread <usb-root> play <id>             play track with mplayer
+ *   rbxread <usb-root> export <name|id>      copy playlist tracks (prefixed)
+ *   rbxread <usb-root> export-tracks         copy all tracks (unprefixed)
+ *   rbxread <usb-root> export-playlists      copy every playlist (prefixed)
+ *   rbxread <usb-root> export-track <id> [<id-end>]  copy one track / id range
  *
  * Debug mode (raw inspection):
  *   rbxread --debug pdb <path>               dump raw PDB file
@@ -36,6 +40,11 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <strings.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
+#include <limits.h>
+#include <ctype.h>
 
 //
 // Path construction
@@ -711,6 +720,836 @@ static void cmd_playlist(const pdb_db_t *db, const rbx_paths_t *paths,
 }
 
 //
+// Export: copy tracks out to a destination tree
+//
+// Layouts:
+//   export <name|id>   -> <OUT>/<playlist>/NNN_<file>   (prefixed, playlist order)
+//   export-tracks      -> <OUT>/tracks/<file>           (unprefixed, all tracks)
+//   export-playlists   -> <OUT>/playlists/<pl>/NNN_<file> (per playlist, prefixed)
+//
+// OUT defaults to the current working directory; an explicit base dir may be
+// given with "--out <dir>". The base dir must not resolve underneath the USB
+// root, so an export can never scribble back onto the source volume. Plain
+// byte-for-byte copies only: no symlinks, no hardlinks.
+//
+
+#define COPY_BUF_SIZE  (1u << 20)   /* 1 MiB streaming buffer */
+
+//
+// Return a pointer to the final path component of a stored track file_path.
+// The rekordbox file_path uses '/' separators regardless of host platform.
+//
+
+static const char *path_basename(const char *file_path)
+{
+	const char *slash = strrchr(file_path, '/');
+
+	return slash ? slash + 1 : file_path;
+}
+
+//
+// Build an id-keyed leaf name of the form "stem_<id>.ext" from a track's
+// basename, inserting the unique id before the extension so it still sorts
+// and plays as its original type. A basename with no '.' just gets "_<id>"
+// appended. A leading-dot name (e.g. ".hidden") is treated as extension-less.
+// Writes into OUT (size OUT_SIZE).
+//
+
+static void basename_with_id(const char *BASENAME, uint32_t ID,
+                             char *OUT, size_t OUT_SIZE)
+{
+	const char *DOT = strrchr(BASENAME, '.');
+
+	if (DOT && DOT != BASENAME)
+		snprintf(OUT, OUT_SIZE, "%.*s_%u%s",
+		         (int)(DOT - BASENAME), BASENAME, ID, DOT);
+	else
+		snprintf(OUT, OUT_SIZE, "%s_%u", BASENAME, ID);
+}
+
+//
+// Build the absolute source path of a track: ROOT + track file_path. The
+// file_path is stored with a leading '/', so a trailing '/' on ROOT is
+// dropped to avoid a doubled slash. Writes into OUT (size OUT_SIZE).
+//
+
+static void build_src_path(const char *ROOT, const char *FILE_PATH,
+                           char *OUT, size_t OUT_SIZE)
+{
+	size_t ROOT_LEN       = strlen(ROOT);
+	int    ROOT_HAS_SLASH = (ROOT_LEN > 0 && ROOT[ROOT_LEN - 1] == '/');
+
+	snprintf(OUT, OUT_SIZE, "%.*s%s",
+	         (int)(ROOT_HAS_SLASH ? ROOT_LEN - 1 : ROOT_LEN), ROOT,
+	         FILE_PATH);
+}
+
+//
+// Recursively create DIR (like mkdir -p). Returns 0 on success, -1 on error.
+//
+
+static int mkdir_p(const char *DIR)
+{
+	char   TMP[PATH_MAX_LEN];
+	size_t LEN = strlen(DIR);
+
+	if (LEN == 0 || LEN >= sizeof(TMP)) {
+		errno = ENAMETOOLONG;
+		return -1;
+	}
+
+	memcpy(TMP, DIR, LEN + 1);
+
+	if (TMP[LEN - 1] == '/')
+		TMP[LEN - 1] = '\0';
+
+	for (char *P = TMP + 1; *P; P++) {
+		if (*P != '/')
+			continue;
+
+		*P = '\0';
+
+		if (mkdir(TMP, 0755) != 0 && errno != EEXIST)
+			return -1;
+
+		*P = '/';
+	}
+
+	if (mkdir(TMP, 0755) != 0 && errno != EEXIST)
+		return -1;
+
+	return 0;
+}
+
+//
+// Join DIR + "/" + LEAF into OUT (size OUT_SIZE). Returns 0 on success, -1 if
+// the result would be truncated. Keeps -Wformat-truncation quiet and makes
+// over-long paths a hard error instead of a silent cut.
+//
+
+static int path_join(char *OUT, size_t OUT_SIZE,
+                     const char *DIR, const char *LEAF)
+{
+	int N = snprintf(OUT, OUT_SIZE, "%s/%s", DIR, LEAF);
+
+	if (N < 0 || (size_t)N >= OUT_SIZE) {
+		fprintf(stderr, "export: path too long: %s/%s\n", DIR, LEAF);
+		return -1;
+	}
+
+	return 0;
+}
+
+//
+// Copy a regular file from SRC to DST (byte-for-byte). If DST already exists
+// it is left untouched and 1 is returned. Returns 0 on a fresh copy, -1 on
+// error.
+//
+
+static int copy_file(const char *SRC, const char *DST)
+{
+	if (access(DST, F_OK) == 0)
+		return 1;
+
+	int SRC_FD = open(SRC, O_RDONLY);
+
+	if (SRC_FD < 0) {
+		fprintf(stderr, "  copy: cannot open source '%s': %s\n",
+		        SRC, strerror(errno));
+		return -1;
+	}
+
+	int DST_FD = open(DST, O_WRONLY | O_CREAT | O_EXCL, 0644);
+
+	if (DST_FD < 0) {
+		fprintf(stderr, "  copy: cannot create '%s': %s\n",
+		        DST, strerror(errno));
+		close(SRC_FD);
+		return -1;
+	}
+
+	char   *BUF = malloc(COPY_BUF_SIZE);
+	int      RC  = 0;
+
+	if (!BUF) {
+		fprintf(stderr, "  copy: out of memory\n");
+		close(SRC_FD);
+		close(DST_FD);
+		unlink(DST);
+		return -1;
+	}
+
+	for (;;) {
+		ssize_t N = read(SRC_FD, BUF, COPY_BUF_SIZE);
+
+		if (N == 0)
+			break;
+
+		if (N < 0) {
+			if (errno == EINTR)
+				continue;
+			fprintf(stderr, "  copy: read error on '%s': %s\n",
+			        SRC, strerror(errno));
+			RC = -1;
+			break;
+		}
+
+		char   *P    = BUF;
+		ssize_t LEFT = N;
+
+		while (LEFT > 0) {
+			ssize_t W = write(DST_FD, P, (size_t)LEFT);
+
+			if (W < 0) {
+				if (errno == EINTR)
+					continue;
+				fprintf(stderr, "  copy: write error on '%s': %s\n",
+				        DST, strerror(errno));
+				RC = -1;
+				break;
+			}
+
+			P    += W;
+			LEFT -= W;
+		}
+
+		if (RC != 0)
+			break;
+	}
+
+	free(BUF);
+	close(SRC_FD);
+
+	if (close(DST_FD) != 0 && RC == 0) {
+		fprintf(stderr, "  copy: close error on '%s': %s\n",
+		        DST, strerror(errno));
+		RC = -1;
+	}
+
+	if (RC != 0)
+		unlink(DST);
+
+	return RC;
+}
+
+//
+// Resolve the export base directory. If OUT_ARG is NULL the current working
+// directory is used. The resolved base must not sit inside the USB root.
+// Returns 0 on success (BASE filled), -1 on error.
+//
+
+static int resolve_export_base(const char *ROOT, const char *OUT_ARG,
+                               char *BASE, size_t BASE_SIZE)
+{
+	char REAL_BASE[PATH_MAX_LEN];
+	char REAL_ROOT[PATH_MAX_LEN];
+
+	const char *WANT = OUT_ARG ? OUT_ARG : ".";
+
+	if (!realpath(WANT, REAL_BASE)) {
+		fprintf(stderr, "export: cannot resolve output dir '%s': %s\n",
+		        WANT, strerror(errno));
+		return -1;
+	}
+
+	if (!realpath(ROOT, REAL_ROOT)) {
+		fprintf(stderr, "export: cannot resolve usb root '%s': %s\n",
+		        ROOT, strerror(errno));
+		return -1;
+	}
+
+	//
+	// Reject a base that is the USB root itself or nested beneath it. A
+	// trailing '/' on the root prefix stops "/mnt/usbX" from matching a
+	// sibling "/mnt/usb-backup".
+	//
+
+	size_t ROOT_LEN = strlen(REAL_ROOT);
+
+	if (strcmp(REAL_BASE, REAL_ROOT) == 0 ||
+	    (strncmp(REAL_BASE, REAL_ROOT, ROOT_LEN) == 0 &&
+	     REAL_BASE[ROOT_LEN] == '/')) {
+		fprintf(stderr,
+		        "export: refusing to write under the USB root '%s'\n",
+		        REAL_ROOT);
+		return -1;
+	}
+
+	if (strlen(REAL_BASE) >= BASE_SIZE) {
+		fprintf(stderr, "export: output path too long\n");
+		return -1;
+	}
+
+	strcpy(BASE, REAL_BASE);
+	return 0;
+}
+
+//
+// Sanitize a playlist name into a single safe path component: replace '/'
+// and any control chars with '_'. Writes into OUT (size OUT_SIZE).
+//
+
+static void sanitize_component(const char *NAME, char *OUT, size_t OUT_SIZE)
+{
+	size_t j = 0;
+
+	if (!NAME || !*NAME)
+		NAME = "unnamed";
+
+	for (size_t i = 0; NAME[i] && j + 1 < OUT_SIZE; i++) {
+		unsigned char C = (unsigned char)NAME[i];
+
+		OUT[j++] = (C == '/' || C < 0x20) ? '_' : (char)C;
+	}
+
+	OUT[j] = '\0';
+}
+
+//
+// Recognize a sequence-prefixed export filename: three decimal digits
+// followed by '_' (e.g. "001_Track.mp3"). Used by --clean to identify files
+// this tool laid down in a previous playlist export, so stale positions from
+// a reordered playlist can be cleared without touching unrelated files.
+//
+
+static int is_seq_prefixed(const char *NAME)
+{
+	return isdigit((unsigned char)NAME[0]) &&
+	       isdigit((unsigned char)NAME[1]) &&
+	       isdigit((unsigned char)NAME[2]) &&
+	       NAME[3] == '_';
+}
+
+//
+// Delete every NNN_-prefixed regular file in DIR. Non-prefixed files, dot
+// entries, and subdirectories are left untouched. Returns the number of files
+// removed, or -1 if the directory could not be opened.
+//
+
+static long clean_seq_prefixed(const char *DIRPATH)
+{
+	DIR    *DH = opendir(DIRPATH);
+	long    REMOVED = 0;
+
+	if (!DH) {
+		if (errno == ENOENT)
+			return 0;   /* nothing to clean */
+		fprintf(stderr, "clean: cannot open '%s': %s\n",
+		        DIRPATH, strerror(errno));
+		return -1;
+	}
+
+	struct dirent *DE;
+
+	while ((DE = readdir(DH)) != NULL) {
+		if (DE->d_name[0] == '.')
+			continue;
+
+		if (!is_seq_prefixed(DE->d_name))
+			continue;
+
+		char PATH[PATH_MAX_LEN];
+
+		if (path_join(PATH, sizeof PATH, DIRPATH, DE->d_name) != 0)
+			continue;
+
+		struct stat ST;
+
+		if (stat(PATH, &ST) != 0 || !S_ISREG(ST.st_mode))
+			continue;
+
+		if (unlink(PATH) == 0)
+			REMOVED++;
+		else
+			fprintf(stderr, "clean: cannot remove '%s': %s\n",
+			        PATH, strerror(errno));
+	}
+
+	closedir(DH);
+	return REMOVED;
+}
+
+//
+// Prompt for a --clean action on a non-empty destination. Returns:
+//   'y' wipe NNN_-prefixed files then export
+//   'n' abort
+//   'm' merge (leave existing files, copy over the top)
+// A non-tty stdin or EOF is treated as 'n' (safe default: do nothing
+// destructive without an explicit answer).
+//
+
+static int confirm_clean(const char *DESTDIR)
+{
+	fprintf(stderr,
+	        "warning: '%s' already contains a previous export.\n"
+	        "  [y] wipe old NNN_ files and re-export\n"
+	        "  [n] abort\n"
+	        "  [m] merge into existing files\n"
+	        "choice [y/n/m]: ",
+	        DESTDIR);
+
+	int C = getchar();
+	int FIRST = C;
+
+	//
+	// Drain the rest of the input line.
+	//
+	while (C != '\n' && C != EOF)
+		C = getchar();
+
+	switch (FIRST) {
+	case 'y': case 'Y': return 'y';
+	case 'm': case 'M': return 'm';
+	default:            return 'n';
+	}
+}
+
+//
+// Return 1 if DIR exists and contains at least one NNN_-prefixed regular file
+// (i.e. a prior export worth prompting about), 0 otherwise.
+//
+
+static int dir_has_seq_prefixed(const char *DIRPATH)
+{
+	DIR           *DH = opendir(DIRPATH);
+	struct dirent *DE;
+	int            FOUND = 0;
+
+	if (!DH)
+		return 0;
+
+	while ((DE = readdir(DH)) != NULL) {
+		if (DE->d_name[0] == '.')
+			continue;
+
+		if (is_seq_prefixed(DE->d_name)) {
+			FOUND = 1;
+			break;
+		}
+	}
+
+	closedir(DH);
+	return FOUND;
+}
+
+//
+// Copy the tracks of one playlist (identified by TARGET_ID) into DESTDIR.
+// When PREFIXED is non-zero each file is named NNN_<original>, numbered in
+// playlist sequence starting at 1. DESTDIR is created if needed. Counts of
+// copied/skipped/failed are added to the *_OUT accumulators. Returns 0 if the
+// directory could be prepared, -1 otherwise.
+//
+
+static int export_one_playlist(const pdb_db_t *db, const char *ROOT,
+                               uint32_t TARGET_ID, const char *DESTDIR,
+                               int PREFIXED, int CLEAN_ACTION,
+                               size_t *COPIED_OUT, size_t *SKIPPED_OUT,
+                               size_t *FAILED_OUT)
+{
+	if (mkdir_p(DESTDIR) != 0) {
+		fprintf(stderr, "export: cannot create '%s': %s\n",
+		        DESTDIR, strerror(errno));
+		return -1;
+	}
+
+	//
+	// CLEAN_ACTION 'y' wipes prior NNN_ files so a reordered playlist does
+	// not leave stale positions behind. 'm' (merge) and 0 (no --clean)
+	// leave the directory as-is.
+	//
+	if (CLEAN_ACTION == 'y') {
+		long N = clean_seq_prefixed(DESTDIR);
+
+		if (N > 0)
+			printf("  cleaned %ld old file(s)\n", N);
+	}
+
+	playlist_collect_ctx_t COL = { NULL, 0, 0 };
+	pdb_walk_playlist_tracks(db, TARGET_ID, collect_playlist_track, &COL);
+
+	if (COL.items && COL.count > 0)
+		qsort(COL.items, COL.count, sizeof *COL.items, cmp_playlist_entry);
+
+	for (size_t i = 0; i < COL.count; i++) {
+		const pdb_track_t *T = COL.items[i].track;
+
+		if (!T || !T->file_path || !T->file_path[0]) {
+			fprintf(stderr, "  skip: track has no file path\n");
+			(*FAILED_OUT)++;
+			continue;
+		}
+
+		char SRC[PATH_MAX_LEN];
+		char DST[PATH_MAX_LEN];
+
+		build_src_path(ROOT, T->file_path, SRC, sizeof SRC);
+
+		const char *BASE = path_basename(T->file_path);
+		char        LEAF[PATH_MAX_LEN];
+
+		if (PREFIXED)
+			snprintf(LEAF, sizeof LEAF, "%03zu_%s", i + 1, BASE);
+		else
+			snprintf(LEAF, sizeof LEAF, "%s", BASE);
+
+		if (path_join(DST, sizeof DST, DESTDIR, LEAF) != 0) {
+			(*FAILED_OUT)++;
+			continue;
+		}
+
+		int RC = copy_file(SRC, DST);
+
+		if (RC == 0)
+			(*COPIED_OUT)++;
+		else if (RC == 1)
+			(*SKIPPED_OUT)++;
+		else
+			(*FAILED_OUT)++;
+	}
+
+	free(COL.items);
+	return 0;
+}
+
+//
+// Find a non-folder playlist node by name or numeric id. Returns the node or
+// NULL, and prints an error on miss.
+//
+
+static const pdb_playlist_node_t *find_playlist_node(const pdb_db_t *db,
+                                                     const char *NAME_OR_ID)
+{
+	char *ENDPTR;
+	long  ID_GUESS = strtol(NAME_OR_ID, &ENDPTR, 10);
+
+	for (size_t i = 0; i < db->num_playlist_nodes; i++) {
+		const pdb_playlist_node_t *N = &db->playlist_nodes[i];
+
+		if (N->is_folder)
+			continue;
+
+		if (*ENDPTR == '\0' && (uint32_t)ID_GUESS == N->id)
+			return N;
+
+		if (N->name && strcasecmp(N->name, NAME_OR_ID) == 0)
+			return N;
+	}
+
+	fprintf(stderr, "playlist '%s' not found\n", NAME_OR_ID);
+	return NULL;
+}
+
+//
+// Subcommand: export <name|id> [--out <dir>]  (feature A)
+//
+
+static void cmd_export_playlist(const pdb_db_t *db, const rbx_paths_t *paths,
+                                const char *NAME_OR_ID, const char *OUT_ARG,
+                                int CLEAN)
+{
+	const pdb_playlist_node_t *NODE = find_playlist_node(db, NAME_OR_ID);
+
+	if (!NODE)
+		return;
+
+	char BASE[PATH_MAX_LEN];
+
+	if (resolve_export_base(paths->root, OUT_ARG, BASE, sizeof BASE) != 0)
+		return;
+
+	char SAFE[PATH_MAX_LEN];
+	sanitize_component(NODE->name, SAFE, sizeof SAFE);
+
+	char DESTDIR[PATH_MAX_LEN];
+	if (path_join(DESTDIR, sizeof DESTDIR, BASE, SAFE) != 0)
+		return;
+
+	//
+	// With --clean, if the target already holds a prior export, ask what
+	// to do. 'n' aborts before anything is written.
+	//
+	int CLEAN_ACTION = 0;
+
+	if (CLEAN && dir_has_seq_prefixed(DESTDIR)) {
+		CLEAN_ACTION = confirm_clean(DESTDIR);
+
+		if (CLEAN_ACTION == 'n') {
+			printf("aborted.\n");
+			return;
+		}
+	}
+
+	size_t COPIED = 0, SKIPPED = 0, FAILED = 0;
+
+	printf("Exporting playlist [%u] %s -> %s\n",
+	       NODE->id, NODE->name ? NODE->name : "", DESTDIR);
+	print_bar();
+
+	export_one_playlist(db, paths->root, NODE->id, DESTDIR, 1, CLEAN_ACTION,
+	                    &COPIED, &SKIPPED, &FAILED);
+
+	print_bar();
+	printf("copied %zu, skipped %zu, failed %zu\n", COPIED, SKIPPED, FAILED);
+}
+
+//
+// Subcommand: export-tracks [--out <dir>]  (feature B)
+//
+// Every distinct track in the library, copied unprefixed into <OUT>/tracks.
+//
+
+static void cmd_export_tracks(const pdb_db_t *db, const rbx_paths_t *paths,
+                              const char *OUT_ARG)
+{
+	char BASE[PATH_MAX_LEN];
+
+	if (resolve_export_base(paths->root, OUT_ARG, BASE, sizeof BASE) != 0)
+		return;
+
+	char DESTDIR[PATH_MAX_LEN];
+	if (path_join(DESTDIR, sizeof DESTDIR, BASE, "tracks") != 0)
+		return;
+
+	if (mkdir_p(DESTDIR) != 0) {
+		fprintf(stderr, "export: cannot create '%s': %s\n",
+		        DESTDIR, strerror(errno));
+		return;
+	}
+
+	printf("Exporting %zu track(s) -> %s\n", db->num_tracks, DESTDIR);
+	print_bar();
+
+	size_t COPIED = 0, SKIPPED = 0, FAILED = 0;
+
+	for (size_t i = 0; i < db->num_tracks; i++) {
+		const pdb_track_t *T = &db->tracks[i];
+
+		if (!T->file_path || !T->file_path[0]) {
+			(FAILED)++;
+			continue;
+		}
+
+		char SRC[PATH_MAX_LEN];
+		char DST[PATH_MAX_LEN];
+		char LEAF[PATH_MAX_LEN];
+
+		build_src_path(paths->root, T->file_path, SRC, sizeof SRC);
+
+		//
+		// Name by the unique track id so two tracks that share a
+		// filename in different folders cannot collide.
+		//
+		basename_with_id(path_basename(T->file_path), T->id,
+		                 LEAF, sizeof LEAF);
+
+		if (path_join(DST, sizeof DST, DESTDIR, LEAF) != 0) {
+			FAILED++;
+			continue;
+		}
+
+		int RC = copy_file(SRC, DST);
+
+		if (RC == 0)
+			COPIED++;
+		else if (RC == 1)
+			SKIPPED++;
+		else
+			FAILED++;
+	}
+
+	print_bar();
+	printf("copied %zu, skipped %zu, failed %zu\n", COPIED, SKIPPED, FAILED);
+}
+
+//
+// Subcommand: export-playlists [--out <dir>]  (feature C)
+//
+// Every non-folder playlist, each into <OUT>/playlists/<name>/NNN_<file>,
+// numbered in that playlist's own sequence.
+//
+
+static void cmd_export_playlists(const pdb_db_t *db, const rbx_paths_t *paths,
+                                 const char *OUT_ARG, int CLEAN)
+{
+	char BASE[PATH_MAX_LEN];
+
+	if (resolve_export_base(paths->root, OUT_ARG, BASE, sizeof BASE) != 0)
+		return;
+
+	char ROOTDIR[PATH_MAX_LEN];
+	if (path_join(ROOTDIR, sizeof ROOTDIR, BASE, "playlists") != 0)
+		return;
+
+	if (mkdir_p(ROOTDIR) != 0) {
+		fprintf(stderr, "export: cannot create '%s': %s\n",
+		        ROOTDIR, strerror(errno));
+		return;
+	}
+
+	//
+	// With --clean, prompt once and apply the chosen action to every
+	// playlist dir, rather than asking per-list. Prompt only if at least
+	// one target dir already holds a prior export.
+	//
+	int CLEAN_ACTION = 0;
+
+	if (CLEAN) {
+		int ANY_EXISTING = 0;
+
+		for (size_t i = 0; i < db->num_playlist_nodes && !ANY_EXISTING; i++) {
+			const pdb_playlist_node_t *N = &db->playlist_nodes[i];
+
+			if (N->is_folder)
+				continue;
+
+			char SAFE[PATH_MAX_LEN];
+			char DESTDIR[PATH_MAX_LEN];
+
+			sanitize_component(N->name, SAFE, sizeof SAFE);
+
+			if (path_join(DESTDIR, sizeof DESTDIR, ROOTDIR, SAFE) != 0)
+				continue;
+
+			if (dir_has_seq_prefixed(DESTDIR))
+				ANY_EXISTING = 1;
+		}
+
+		if (ANY_EXISTING) {
+			CLEAN_ACTION = confirm_clean(ROOTDIR);
+
+			if (CLEAN_ACTION == 'n') {
+				printf("aborted.\n");
+				return;
+			}
+		}
+	}
+
+	size_t COPIED = 0, SKIPPED = 0, FAILED = 0, LISTS = 0;
+
+	printf("Exporting all playlists -> %s\n", ROOTDIR);
+	print_bar();
+
+	for (size_t i = 0; i < db->num_playlist_nodes; i++) {
+		const pdb_playlist_node_t *N = &db->playlist_nodes[i];
+
+		if (N->is_folder)
+			continue;
+
+		char SAFE[PATH_MAX_LEN];
+		sanitize_component(N->name, SAFE, sizeof SAFE);
+
+		char DESTDIR[PATH_MAX_LEN];
+		if (path_join(DESTDIR, sizeof DESTDIR, ROOTDIR, SAFE) != 0)
+			continue;
+
+		printf("  [%u] %s\n", N->id, N->name ? N->name : "(unnamed)");
+
+		export_one_playlist(db, paths->root, N->id, DESTDIR, 1,
+		                    CLEAN_ACTION, &COPIED, &SKIPPED, &FAILED);
+		LISTS++;
+	}
+
+	print_bar();
+	printf("%zu playlist(s): copied %zu, skipped %zu, failed %zu\n",
+	       LISTS, COPIED, SKIPPED, FAILED);
+}
+
+//
+// Copy one track by id into DESTDIR (unprefixed, basename naming). Adds to the
+// *_OUT accumulators. A missing id or a track without a file path counts as a
+// failure but is not fatal.
+//
+
+static void export_track_by_id(const pdb_db_t *db, const char *ROOT,
+                               uint32_t ID, const char *DESTDIR,
+                               size_t *COPIED_OUT, size_t *SKIPPED_OUT,
+                               size_t *FAILED_OUT)
+{
+	const pdb_track_t *T = pdb_find_track(db, ID);
+
+	if (!T) {
+		fprintf(stderr, "  skip: track %u not found\n", ID);
+		(*FAILED_OUT)++;
+		return;
+	}
+
+	if (!T->file_path || !T->file_path[0]) {
+		fprintf(stderr, "  skip: track %u has no file path\n", ID);
+		(*FAILED_OUT)++;
+		return;
+	}
+
+	char SRC[PATH_MAX_LEN];
+	char DST[PATH_MAX_LEN];
+
+	build_src_path(ROOT, T->file_path, SRC, sizeof SRC);
+
+	if (path_join(DST, sizeof DST, DESTDIR,
+	              path_basename(T->file_path)) != 0) {
+		(*FAILED_OUT)++;
+		return;
+	}
+
+	int RC = copy_file(SRC, DST);
+
+	if (RC == 0)
+		(*COPIED_OUT)++;
+	else if (RC == 1)
+		(*SKIPPED_OUT)++;
+	else
+		(*FAILED_OUT)++;
+}
+
+//
+// Subcommand: export-track <id> [<id-end>] [--out <dir>]  (feature D)
+//
+// Copy a single track, or an inclusive range of track ids, flat into the
+// output dir (default cwd) — no per-track subdir, unprefixed. The range is
+// over track ids, not playlist positions; ids in the span that do not exist
+// are reported and skipped rather than treated as fatal.
+//
+
+static void cmd_export_track(const pdb_db_t *db, const rbx_paths_t *paths,
+                             uint32_t ID_START, uint32_t ID_END,
+                             const char *OUT_ARG)
+{
+	char BASE[PATH_MAX_LEN];
+
+	if (resolve_export_base(paths->root, OUT_ARG, BASE, sizeof BASE) != 0)
+		return;
+
+	if (mkdir_p(BASE) != 0) {
+		fprintf(stderr, "export: cannot create '%s': %s\n",
+		        BASE, strerror(errno));
+		return;
+	}
+
+	size_t COPIED = 0, SKIPPED = 0, FAILED = 0;
+
+	if (ID_START == ID_END)
+		printf("Exporting track %u -> %s\n", ID_START, BASE);
+	else
+		printf("Exporting tracks %u..%u -> %s\n",
+		       ID_START, ID_END, BASE);
+
+	print_bar();
+
+	for (uint32_t ID = ID_START; ID <= ID_END; ID++) {
+		export_track_by_id(db, paths->root, ID, BASE,
+		                   &COPIED, &SKIPPED, &FAILED);
+
+		//
+		// Guard against wraparound when ID_END is UINT32_MAX.
+		//
+		if (ID == UINT32_MAX)
+			break;
+	}
+
+	print_bar();
+	printf("copied %zu, skipped %zu, failed %zu\n", COPIED, SKIPPED, FAILED);
+}
+
+//
 // Subcommand: history
 //
 
@@ -1141,6 +1980,33 @@ static void cmd_settings(const rbx_paths_t *paths)
 }
 
 //
+// Scan an argv slice [START, END) for the shared export options:
+//   --out <dir>   sets *OUT_P to <dir>
+//   --clean       sets *CLEAN_P to 1
+// Unknown tokens are ignored here (positional args are handled by the caller
+// before this is invoked). Returns 0 on success, -1 if --out is given without
+// a following directory.
+//
+
+static int parse_export_opts(int argc, char *argv[], int START, int END,
+                             const char **OUT_P, int *CLEAN_P)
+{
+	for (int i = START; i < END && i < argc; i++) {
+		if (strcmp(argv[i], "--clean") == 0) {
+			*CLEAN_P = 1;
+		} else if (strcmp(argv[i], "--out") == 0) {
+			if (i + 1 >= END || i + 1 >= argc) {
+				fprintf(stderr, "export: --out requires a directory\n");
+				return -1;
+			}
+			*OUT_P = argv[++i];
+		}
+	}
+
+	return 0;
+}
+
+//
 // Usage
 //
 
@@ -1159,6 +2025,20 @@ static void usage(const char *prog)
 	        "  search <term>           search tracks by title/artist\n"
 	        "  play <id>               play track with mplayer\n"
 	        "  settings                dump player and mixer settings\n"
+	        "  export <name|id> [--out <dir>] [--clean]\n"
+	        "                          copy a playlist's tracks, prefixed\n"
+	        "                          NNN_ in playlist order, into\n"
+	        "                          <dir>/<playlist>/ (dir defaults to cwd)\n"
+	        "                          --clean: prompt to wipe an old export\n"
+	        "  export-tracks [--out <dir>]\n"
+	        "                          copy every track into <dir>/tracks/,\n"
+	        "                          named <stem>_<id>.<ext> (id is unique)\n"
+	        "  export-playlists [--out <dir>] [--clean]\n"
+	        "                          copy every playlist into\n"
+	        "                          <dir>/playlists/<name>/ (prefixed)\n"
+	        "  export-track <id> [<id-end>] [--out <dir>]\n"
+	        "                          copy one track, or an inclusive id\n"
+	        "                          range, flat into <dir> (default cwd)\n"
 	        "\n"
 	        "Debug mode (raw file inspection):\n"
 	        "  %s --debug pdb <file>   dump raw PDB file\n"
@@ -1208,7 +2088,8 @@ int main(int argc, char *argv[])
 
 	static const char * const SUBCMDS[] = {
 		"tracks", "playlists", "playlist", "track",
-		"history", "search", "play", "settings", NULL
+		"history", "search", "play", "settings",
+		"export", "export-tracks", "export-playlists", "export-track", NULL
 	};
 
 	/*
@@ -1358,6 +2239,79 @@ int main(int argc, char *argv[])
 		}
 	} else if (strcmp(subcmd, "settings") == 0) {
 		cmd_settings(&paths);
+	} else if (strcmp(subcmd, "export") == 0) {
+		if (argc <= arg3_idx) {
+			fprintf(stderr, "export: missing playlist name or id\n");
+		} else {
+			const char *NAME  = argv[arg3_idx];
+			const char *OUT   = NULL;
+			int         CLEAN = 0;
+			//
+			// Options (--out <dir>, --clean) follow the name in
+			// any order.
+			//
+			if (parse_export_opts(argc, argv, arg3_idx + 1, argc,
+			                      &OUT, &CLEAN) == 0)
+				cmd_export_playlist(db, &paths, NAME, OUT, CLEAN);
+		}
+	} else if (strcmp(subcmd, "export-tracks") == 0) {
+		const char *OUT   = NULL;
+		int         CLEAN = 0;   /* --clean is a no-op for flat dump */
+		(void)CLEAN;
+		if (parse_export_opts(argc, argv, arg3_idx, argc,
+		                      &OUT, &CLEAN) == 0)
+			cmd_export_tracks(db, &paths, OUT);
+	} else if (strcmp(subcmd, "export-playlists") == 0) {
+		const char *OUT   = NULL;
+		int         CLEAN = 0;
+		if (parse_export_opts(argc, argv, arg3_idx, argc,
+		                      &OUT, &CLEAN) == 0)
+			cmd_export_playlists(db, &paths, OUT, CLEAN);
+	} else if (strcmp(subcmd, "export-track") == 0) {
+		//
+		// Forms:
+		//   export-track <id>
+		//   export-track <id> --out <dir>
+		//   export-track <id-start> <id-end>
+		//   export-track <id-start> <id-end> --out <dir>
+		//
+		if (argc <= arg3_idx) {
+			fprintf(stderr, "export-track: missing track id\n");
+		} else {
+			char       *end;
+			long        v1 = strtol(argv[arg3_idx], &end, 10);
+			int         ok = (*end == '\0' && v1 > 0);
+			long        v2 = v1;
+			const char *OUT = NULL;
+			int         next = arg3_idx + 1;
+
+			if (ok && argc > next && strcmp(argv[next], "--out") != 0) {
+				//
+				// A second bare number: range end.
+				//
+				v2 = strtol(argv[next], &end, 10);
+				if (*end != '\0' || v2 <= 0)
+					ok = 0;
+				next++;
+			}
+
+			if (ok && argc > next + 1 &&
+			    strcmp(argv[next], "--out") == 0)
+				OUT = argv[next + 1];
+
+			if (!ok) {
+				fprintf(stderr,
+				        "error: invalid track id/range\n"
+				        "usage: export-track <id> [<id-end>] [--out <dir>]\n");
+			} else if (v2 < v1) {
+				fprintf(stderr,
+				        "error: range end %ld is before start %ld\n",
+				        v2, v1);
+			} else {
+				cmd_export_track(db, &paths,
+				                 (uint32_t)v1, (uint32_t)v2, OUT);
+			}
+		}
 	} else {
 		fprintf(stderr, "unknown command '%s'\n", subcmd);
 		pdb_free(db);
