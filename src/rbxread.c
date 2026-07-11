@@ -1202,9 +1202,9 @@ static int export_one_playlist(const pdb_db_t *db, const char *ROOT,
 		if (RC == 0 || RC == 1) {
 			const pdb_artist_t *A = pdb_find_artist(db, T->artist_id);
 
-			printf("  %s%s | %s\n",
+			printf("  %s %s | %s\n",
+			       RC == 1 ? "[skipped]" : "[copied] ",
 			       LEAF,
-			       RC == 1 ? " [skipped]" : "",
 			       A && A->name ? A->name : "");
 		}
 
@@ -1361,9 +1361,9 @@ static void cmd_export_tracks(const pdb_db_t *db, const rbx_paths_t *paths,
 		if (RC == 0 || RC == 1) {
 			const pdb_artist_t *A = pdb_find_artist(db, T->artist_id);
 
-			printf("  %s%s | %s\n",
+			printf("  %s %s | %s\n",
+			       RC == 1 ? "[skipped]" : "[copied] ",
 			       LEAF,
-			       RC == 1 ? " [skipped]" : "",
 			       A && A->name ? A->name : "");
 		}
 
@@ -1514,10 +1514,10 @@ static void export_track_by_id(const pdb_db_t *db, const char *ROOT,
 	if (RC == 0 || RC == 1) {
 		const pdb_artist_t *A = pdb_find_artist(db, T->artist_id);
 
-		printf("  %5u | %s%s | %s -> %s\n",
+		printf("  %s %5u | %s | %s -> %s\n",
+		       RC == 1 ? "[skipped]" : "[copied] ",
 		       T->id,
 		       T->title ? T->title : "(no title)",
-		       RC == 1 ? " [skipped]" : "",
 		       A && A->name ? A->name : "",
 		       LEAF);
 	}
