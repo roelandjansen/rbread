@@ -95,44 +95,81 @@ typedef struct __attribute__((packed)) {
 } anlz_beat_grid_body_t;
 
 //
-// Cue entry (v1, inside PCOB sections)
+// Cue List section header (PCOB / PCO2). len_header for PCOB is 0x18 (24),
+// for PCO2 it is 0x14 (20); the body (cue entries) starts at that offset.
+// A file normally carries up to two sections of a given tag: one with
+// type 0 (memory points/loops) and one with type 1 (hot cues/loops).
+// Entries of different types must not be mixed within a single section.
+//
+
+#define ANLZ_CUE_LIST_HDR_LEN      0x18   /* PCOB header length */
+#define ANLZ_CUE_LIST_EXT_HDR_LEN  0x14   /* PCO2 header length */
+
+//
+// Cue entry (v1, inside PCOB sections). Fixed 56 (0x38) bytes.
+//
+//   0x00 tag[4] "PCPT"   0x04 len_header(=0x1c)  0x08 len_entry(=0x38)
+//   0x0c hot_cue[4]      (0 = memory cue, 1-8 = hot cue slot A-H)
+//   0x10 status[4]       (0 = normal, 4 = active loop)
+//   0x14 unknown[4]      (always 0x00100000)
+//   0x18 order_first[2]  0x1a order_last[2]  (sort order hints)
+//   0x1c type[1]         (1 = position, 2 = loop)
+//   0x1d unknown[3]      (always 0x0003e8)
+//   0x20 time_ms[4]
+//   0x24 loop_time_ms[4] (only meaningful if type == 2)
+//   0x28 unknown[16]
 //
 
 typedef struct __attribute__((packed)) {
 	char     tag[4];            /* "PCPT" */
-	uint32_t len_header;        /* +4,  = 28 */
-	uint32_t len_entry;         /* +8,  = 56 */
-	uint8_t  unknown0[3];       /* +12 */
-	uint8_t  hot_cue;           /* +15: 0 = memory cue; 1–8 = hot cue slot A–H */
-	uint32_t unknown1;          /* +16 */
-	uint32_t unknown2;          /* +20 */
-	uint32_t loop_time_ms;      /* +24: 0xffffffff if not a loop */
-	uint32_t unknown3;          /* +28: color/flags */
-	uint32_t time_ms;           /* +32: position in milliseconds */
-	uint8_t  unknown4[20];      /* +36 */
+	uint32_t len_header;        /* = 0x1c (28) */
+	uint32_t len_entry;         /* = 0x38 (56) */
+	uint32_t hot_cue;           /* 0x0c: 0 = memory cue; 1-8 = hot cue slot A-H */
+	uint32_t status;            /* 0x10: 0 = normal, 4 = active loop */
+	uint32_t unknown0;          /* 0x14: always 0x00100000 */
+	uint16_t order_first;       /* 0x18 */
+	uint16_t order_last;        /* 0x1a */
+	uint8_t  type;              /* 0x1c: 1 = position, 2 = loop */
+	uint8_t  unknown1[3];       /* 0x1d: always 0x0003e8 */
+	uint32_t time_ms;           /* 0x20 */
+	uint32_t loop_time_ms;      /* 0x24: valid only if type == 2 */
+	uint8_t  unknown2[16];      /* 0x28 */
 } anlz_cue_entry_t;
 
 //
-// Cue entry (v2 / extended, inside PCO2 sections — Nexus 2+)
-// Adds color and label support.
+// Cue entry (v2 / extended, inside PCO2 sections — Nexus 2+). Variable
+// length; len_entry gives the true size, since comment text and the
+// trailing color bytes are only present when the entry is complete.
+//
+//   0x00 tag[4] "PCP2"    0x04 len_header(=0x10)  0x08 len_entry
+//   0x0c hot_cue[4]       (0 = memory cue, 1-8 = hot cue slot A-H)
+//   0x10 type[1]          (1 = position, 2 = loop)
+//   0x11 unknown[3]       (always 0x0003e8)
+//   0x14 time_ms[4]       0x18 loop_time_ms[4] (only if type == 2)
+//   0x1c color_id[1]      (memory point color, unused for hot cues)
+//   0x1d unknown[7]       (first byte usually 0x01, rest 0x00)
+//   0x24 loop_numerator[2]   0x26 loop_denominator[2]
+//   0x28 len_comment[4]
+//   0x2c comment          (len_comment bytes, UTF-16BE + trailing NUL)
+//   ...  color_code[1] color_r[1] color_g[1] color_b[1]  (right after comment)
 //
 
 typedef struct __attribute__((packed)) {
 	char     tag[4];            /* "PCP2" */
-	uint32_t len_header;
+	uint32_t len_header;        /* = 0x10 (16) */
 	uint32_t len_entry;
-	uint8_t  hot_cue;
-	uint8_t  type;
-	uint8_t  unknown0[2];
-	uint32_t time_ms;
-	uint32_t loop_time_ms;
-	uint8_t  color_id;
-	uint8_t  color_r;
-	uint8_t  color_g;
-	uint8_t  color_b;
-	uint8_t  unknown1[6];
-	uint16_t len_comment;
-	/* followed by len_comment bytes of UTF-16LE text */
+	uint32_t hot_cue;            /* 0x0c */
+	uint8_t  type;                /* 0x10: 1 = position, 2 = loop */
+	uint8_t  unknown0[3];        /* 0x11: always 0x0003e8 */
+	uint32_t time_ms;             /* 0x14 */
+	uint32_t loop_time_ms;        /* 0x18 */
+	uint8_t  color_id;            /* 0x1c */
+	uint8_t  unknown1[7];         /* 0x1d */
+	uint16_t loop_numerator;      /* 0x24 */
+	uint16_t loop_denominator;    /* 0x26 */
+	uint32_t len_comment;         /* 0x28 */
+	/* followed by len_comment bytes of UTF-16BE text, then
+	 * color_code[1] color_r[1] color_g[1] color_b[1] */
 } anlz_cue_entry_ext_t;
 
 //
@@ -140,14 +177,16 @@ typedef struct __attribute__((packed)) {
 //
 
 typedef struct {
-	uint8_t  hot_cue;           /* 0 = memory cue, 1–N = hot cue slot */
-	uint8_t  type;              /* anlz_cue_type_t */
+	uint8_t  hot_cue;           /* 0 = memory cue, 1-N = hot cue slot */
+	uint8_t  type;                /* anlz_cue_type_t */
+	uint8_t  is_loop;              /* 1 if this cue stores a loop */
 	uint32_t time_ms;
-	uint32_t loop_time_ms;      /* 0xffffffff if not a loop */
+	uint32_t loop_time_ms;         /* valid only if is_loop */
+	uint8_t  color_id;              /* memory point color id (v2 only) */
 	uint8_t  color_r;
 	uint8_t  color_g;
 	uint8_t  color_b;
-	char    *comment;           /* may be NULL */
+	char    *comment;                /* may be NULL, v2 only */
 } anlz_cue_t;
 
 //
@@ -204,6 +243,34 @@ const anlz_beat_t *anlz_beat_at(const anlz_file_t *anlz, uint32_t time_ms);
  * Get the BPM at a given millisecond position (returns 0.0 if unavailable).
  */
 float anlz_bpm_at(const anlz_file_t *anlz, uint32_t time_ms);
+
+//
+// Writing
+//
+
+/*
+ * Replace every cue point in an ANLZ file on disk with the given set,
+ * rewriting its cue-list section(s) (PCOB for .DAT, PCO2 for .EXT/.2EX;
+ * chosen by whichever sections the file already contains, falling back
+ * to the file extension if it has none). Memory points (hot_cue == 0)
+ * and hot cues (hot_cue > 0) are written as separate sections per the
+ * on-disk format; every other section (beat grid, waveform, path, ...)
+ * is copied through unchanged.
+ *
+ * The legacy v1 (PCOB, ".DAT") entry format has no fields for color or
+ * comment text at all, so writing to a ".DAT" file always drops those
+ * even if CUES carries them; write the matching ".EXT" file as well to
+ * preserve them, since v2 (PCO2) supports both.
+ *
+ * Before touching PATH: the rebuilt file is re-parsed in memory and the
+ * resulting cues are compared against CUES/NUM_CUES (color/comment only
+ * checked when writing v2); on any mismatch nothing is written. The
+ * existing file is preserved as PATH ".bak" (overwriting any previous
+ * backup) before the new file replaces it.
+ *
+ * Returns 0 on success, -1 on error (nothing on disk is modified).
+ */
+int anlz_write_cues(const char *path, const anlz_cue_t *cues, uint32_t num_cues);
 
 #ifdef __cplusplus
 }

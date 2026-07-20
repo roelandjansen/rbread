@@ -80,7 +80,49 @@ Shows all playlists and folders with their IDs and parent relationships.
 ```
 Shows auto-generated session history (tracks played in each session).
 
-## Advanced Usage
+## Cue Export / Import
+
+### 16. Export All Cues to CSV
+```bash
+./rbxread /mnt/usb export-cues --out ~/backups
+```
+Writes `~/backups/cues.csv`, one row per hot cue / memory cue across the
+whole library, with enough track metadata (title, artist, file path) to
+read by eye and enough identity (track id + file path) to match back up
+on import. Tracks with no cues are not written.
+
+**CSV Columns:**
+- TrackID, Title, Artist, FilePath, AnalyzePath
+- HotCue (0 = memory cue, 1-8 = hot cue slot A-H)
+- TimeMs, IsLoop, LoopTimeMs
+- ColorId, ColorR, ColorG, ColorB
+- Comment
+
+### 17. Import Cues Back Into a Library
+```bash
+./rbxread /mnt/usb import-cues ~/backups/cues.csv
+```
+Matches each row's track by TrackID (falling back to FilePath if the id
+doesn't exist in this library, or points at a different file now), then
+writes the cues into that track's `.DAT` and, if present, `.EXT`
+analysis files.
+
+**Before writing anything**, each file is rebuilt in memory and
+re-parsed to confirm it round-trips back to the intended cues; a file is
+only touched on disk if that check passes. The previous version of every
+file that gets written is kept alongside it as `<file>.bak`.
+
+**Known limitation:** the legacy `.DAT` cue format has no fields for
+color or comment text at all, so those only survive on tracks whose
+`.EXT` file also gets updated (present for Nexus 2+ / CDJ-3000 analyses).
+
+**Recommended before relying on this on a live gig:** try `export-cues`
+then `import-cues` on a spare/non-critical USB stick first, and confirm
+the cues still look right for a `track <id>` afterwards. Several header
+bytes in the on-disk cue format are documented as observed-but-unexplained
+rather than fully specified, so treat this as best-effort.
+
+
 
 ### 10. Inspect ANLZ Files
 ```bash

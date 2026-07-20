@@ -17,6 +17,8 @@
  *   rbxread <usb-root> export-tracks         copy all tracks (unprefixed)
  *   rbxread <usb-root> export-playlists      copy every playlist (prefixed)
  *   rbxread <usb-root> export-track <id> [<id-end>]  copy one track / id range
+ *   rbxread <usb-root> export-cues            write all cues to cues.csv
+ *   rbxread <usb-root> import-cues <file>     write cues.csv back into ANLZ
  *
  * Debug mode (raw inspection):
  *   rbxread --debug pdb <path>               dump raw PDB file
@@ -171,6 +173,95 @@ static void build_anlz_path(const rbx_paths_t *paths, const char *analyze_path,
 				out[len] = '\0';
 		}
 	}
+}
+
+//
+// Derive the sibling ".EXT" path for a ".DAT" analysis path (or any
+// path with an extension). Returns 0 on success, -1 if OUT is too
+// small or DAT_PATH has no extension.
+//
+
+static int build_ext_path(const char *dat_path, char *out, size_t outlen)
+{
+	if (snprintf(out, outlen, "%s", dat_path) >= (int)outlen)
+		return -1;
+
+	char *dot = strrchr(out, '.');
+
+	if (!dot || (size_t)(dot - out) + 5 > outlen)
+		return -1;
+
+	memcpy(dot, ".EXT", 5);
+	return 0;
+}
+
+//
+// CSV helpers (RFC 4180-ish: fields always quoted, internal quotes
+// doubled). Used by export-cues / import-cues, which round-trip
+// free-text cue comments that may contain commas or quotes.
+//
+
+static void csv_write_field(FILE *out, const char *s)
+{
+	fputc('"', out);
+	for (const char *p = s ? s : ""; *p; p++) {
+		if (*p == '"')
+			fputc('"', out);
+		fputc(*p, out);
+	}
+	fputc('"', out);
+}
+
+//
+// Split one CSV line (already read, trailing newline stripped) into up
+// to MAX_FIELDS fields, unquoting/unescaping in place. Returns the
+// number of fields found, or -1 on a malformed (unterminated quote)
+// line. LINE is modified; FIELDS[i] point back into it.
+//
+
+static int csv_parse_line(char *line, char **fields, int max_fields)
+{
+	int    nfields = 0;
+	char  *p        = line;
+
+	while (nfields < max_fields) {
+		fields[nfields] = p;
+
+		if (*p == '"') {
+			char *w = p;   /* write cursor, unescaping in place */
+			p++;
+			for (;;) {
+				if (*p == '\0')
+					return -1;   /* unterminated quote */
+				if (*p == '"') {
+					if (p[1] == '"') {
+						*w++ = '"';
+						p    += 2;
+						continue;
+					}
+					p++;   /* closing quote */
+					break;
+				}
+				*w++ = *p++;
+			}
+			*w = '\0';
+		} else {
+			while (*p && *p != ',')
+				p++;
+		}
+
+		nfields++;
+
+		if (*p == ',') {
+			*p = '\0';
+			p++;
+			continue;
+		}
+
+		break;
+	}
+
+	return nfields;
 }
 
 //
@@ -538,26 +629,26 @@ static void cmd_track(const pdb_db_t *db, const rbx_paths_t *paths, uint32_t id)
 		anlz_file_t *anlz = anlz_open(anlz_path);
 
 		if (anlz) {
-			/* also load .EXT for additional cues */
+			/*
+			 * .EXT (v2/extended), when present and non-empty, carries
+			 * the same cues as .DAT plus color/comment — it's a
+			 * superset, not an addition. Prefer it wholesale rather
+			 * than appending, or every cue would be double-counted.
+			 */
 			char ext_path[PATH_MAX_LEN];
-			snprintf(ext_path, sizeof ext_path, "%s", anlz_path);
-			char *dot = strrchr(ext_path, '.');
-			/* Need room for ".EXT" + NUL in place; the extension is
-			 * derived from an untrusted DB path, so verify the swap
-			 * cannot run off the end of the buffer. */
-			if (dot && (size_t)(dot - ext_path) + 5 <= sizeof ext_path) {
-				memcpy(dot, ".EXT", 5);
+			if (build_ext_path(anlz_path, ext_path, sizeof ext_path) == 0) {
 				anlz_file_t *ext = anlz_open(ext_path);
 				if (ext && ext->num_cues > 0) {
-					anlz_cue_t *merged = realloc(anlz->cues,
-					    (anlz->num_cues + ext->num_cues) * sizeof(anlz_cue_t));
-					if (merged) {
-						anlz->cues = merged;
-						memcpy(anlz->cues + anlz->num_cues,
-						       ext->cues,
-						       ext->num_cues * sizeof(anlz_cue_t));
-						anlz->num_cues += ext->num_cues;
-					}
+					for (uint32_t i = 0; i < anlz->num_cues; i++)
+						free(anlz->cues[i].comment);
+					free(anlz->cues);
+					anlz->cues     = ext->cues;
+					anlz->num_cues = ext->num_cues;
+					/* ownership of cues/comments moves to anlz;
+					 * clear EXT's copies so anlz_free(ext) below
+					 * doesn't free them out from under us */
+					ext->cues     = NULL;
+					ext->num_cues = 0;
 				}
 				if (ext)
 					anlz_free(ext);
@@ -597,7 +688,7 @@ static void cmd_track(const pdb_db_t *db, const rbx_paths_t *paths, uint32_t id)
 
 					printf("    [%s %c] %7u ms", type, slot, c->time_ms);
 
-					if (c->loop_time_ms != 0xffffffff)
+					if (c->is_loop)
 						printf(" -> %u ms (loop)", c->loop_time_ms);
 
 					if (c->color_r || c->color_g || c->color_b)
@@ -1580,6 +1671,363 @@ static void cmd_export_track(const pdb_db_t *db, const rbx_paths_t *paths,
 }
 
 //
+// Subcommand: export-cues [--out <dir>]
+//
+// Whole-library export of hot cues / memory cues to a CSV, one row per
+// cue point, carrying enough track metadata (title/artist/path) to be
+// human-readable and enough identity (id + file path) to be matched
+// back up on import. Tracks with no cues are not written (nothing to
+// restore for them).
+//
+
+#define CUES_CSV_HEADER \
+	"TrackID,Title,Artist,FilePath,AnalyzePath,HotCue,TimeMs," \
+	"IsLoop,LoopTimeMs,ColorId,ColorR,ColorG,ColorB,Comment\n"
+
+static void export_track_cues_csv(FILE *out, const pdb_db_t *db,
+                                  const rbx_paths_t *paths, const pdb_track_t *t,
+                                  uint32_t *num_cues_out)
+{
+	*num_cues_out = 0;
+
+	if (!t->analyze_path || !t->analyze_path[0])
+		return;
+
+	char anlz_path[PATH_MAX_LEN];
+	build_anlz_path(paths, t->analyze_path, anlz_path, sizeof anlz_path);
+
+	anlz_file_t *anlz = anlz_open(anlz_path);
+	if (!anlz)
+		return;
+
+	/*
+	 * .EXT (v2/extended), when present and non-empty, carries the same
+	 * cues as .DAT plus color/comment — it's a superset, not an
+	 * addition. Prefer it wholesale rather than appending, or every
+	 * cue would be exported twice.
+	 */
+	char ext_path[PATH_MAX_LEN];
+	if (build_ext_path(anlz_path, ext_path, sizeof ext_path) == 0) {
+		anlz_file_t *ext = anlz_open(ext_path);
+		if (ext && ext->num_cues > 0) {
+			for (uint32_t i = 0; i < anlz->num_cues; i++)
+				free(anlz->cues[i].comment);
+			free(anlz->cues);
+			anlz->cues     = ext->cues;
+			anlz->num_cues = ext->num_cues;
+			/* ownership of cues/comments moves to anlz; clear EXT's
+			 * copies so anlz_free(ext) below doesn't free them too */
+			ext->cues     = NULL;
+			ext->num_cues = 0;
+		}
+		if (ext)
+			anlz_free(ext);
+	}
+
+	const pdb_artist_t *artist = pdb_find_artist(db, t->artist_id);
+
+	for (uint32_t i = 0; i < anlz->num_cues; i++) {
+		const anlz_cue_t *c = &anlz->cues[i];
+
+		fprintf(out, "%u,", t->id);
+		csv_write_field(out, t->title);
+		fputc(',', out);
+		csv_write_field(out, artist ? artist->name : NULL);
+		fputc(',', out);
+		csv_write_field(out, t->file_path);
+		fputc(',', out);
+		csv_write_field(out, t->analyze_path);
+		fprintf(out, ",%u,%u,%u,%u,%u,%u,%u,%u,",
+		        c->hot_cue, c->time_ms, c->is_loop, c->loop_time_ms,
+		        c->color_id, c->color_r, c->color_g, c->color_b);
+		csv_write_field(out, c->comment);
+		fputc('\n', out);
+	}
+
+	*num_cues_out = anlz->num_cues;
+	anlz_free(anlz);
+}
+
+static void cmd_export_cues(const pdb_db_t *db, const rbx_paths_t *paths,
+                            const char *OUT_ARG)
+{
+	char BASE[PATH_MAX_LEN], DEST[PATH_MAX_LEN];
+
+	if (resolve_export_base(paths->root, OUT_ARG, BASE, sizeof BASE) != 0)
+		return;
+
+	if (mkdir_p(BASE) != 0) {
+		fprintf(stderr, "export-cues: cannot create '%s': %s\n",
+		        BASE, strerror(errno));
+		return;
+	}
+
+	if (path_join(DEST, sizeof DEST, BASE, "cues.csv") != 0)
+		return;
+
+	FILE *out = fopen(DEST, "w");
+	if (!out) {
+		fprintf(stderr, "export-cues: cannot create '%s': %s\n",
+		        DEST, strerror(errno));
+		return;
+	}
+
+	fputs(CUES_CSV_HEADER, out);
+
+	pdb_track_t *sorted = sorted_tracks(db);
+	if (!sorted && db->num_tracks > 0) {
+		fprintf(stderr, "error: out of memory\n");
+		fclose(out);
+		return;
+	}
+
+	size_t   TRACKS_WITH_CUES = 0;
+	uint32_t TOTAL_CUES       = 0;
+
+	for (size_t i = 0; i < db->num_tracks; i++) {
+		uint32_t n = 0;
+		export_track_cues_csv(out, db, paths, &sorted[i], &n);
+		if (n > 0) {
+			TRACKS_WITH_CUES++;
+			TOTAL_CUES += n;
+		}
+	}
+
+	free(sorted);
+	fclose(out);
+
+	printf("Exported %u cue points from %zu tracks -> %s\n",
+	       TOTAL_CUES, TRACKS_WITH_CUES, DEST);
+}
+
+//
+// Subcommand: import-cues <file>
+//
+// Reverse of export-cues: reads a cues.csv (as produced above, or hand
+// edited in the same format) and writes each track's cues back into its
+// ANLZ files via anlz_write_cues(). Tracks are matched primarily by
+// TrackID; if that id doesn't exist in the current library, or its file
+// path doesn't match, falls back to matching by FilePath. Unmatched
+// tracks are reported and skipped rather than treated as fatal.
+//
+// Every write goes through anlz_write_cues()'s own self-check and
+// automatic ".bak" backup (see anlz.h); this command does not bypass
+// that safety net.
+//
+
+typedef struct {
+	uint32_t    track_id;
+	char        file_path[PATH_MAX_LEN];
+	anlz_cue_t  cue;
+} import_row_t;
+
+static int cmp_import_row_track_id(const void *a, const void *b)
+{
+	const import_row_t *ra = (const import_row_t *)a;
+	const import_row_t *rb = (const import_row_t *)b;
+	if (ra->track_id < rb->track_id) return -1;
+	if (ra->track_id > rb->track_id) return  1;
+	return 0;
+}
+
+static int parse_import_row(char *line, import_row_t *row)
+{
+	char *fields[14];
+	int   n = csv_parse_line(line, fields, 14);
+
+	if (n != 14)
+		return -1;
+
+	memset(row, 0, sizeof *row);
+	row->track_id = (uint32_t)strtoul(fields[0], NULL, 10);
+	snprintf(row->file_path, sizeof row->file_path, "%s", fields[3]);
+
+	row->cue.hot_cue      = (uint8_t)strtoul(fields[5], NULL, 10);
+	row->cue.type         = row->cue.hot_cue ? ANLZ_CUE_HOT : ANLZ_CUE_MEMORY;
+	row->cue.time_ms      = (uint32_t)strtoul(fields[6], NULL, 10);
+	row->cue.is_loop      = (uint8_t)strtoul(fields[7], NULL, 10);
+	row->cue.loop_time_ms = (uint32_t)strtoul(fields[8], NULL, 10);
+	row->cue.color_id     = (uint8_t)strtoul(fields[9], NULL, 10);
+	row->cue.color_r      = (uint8_t)strtoul(fields[10], NULL, 10);
+	row->cue.color_g      = (uint8_t)strtoul(fields[11], NULL, 10);
+	row->cue.color_b      = (uint8_t)strtoul(fields[12], NULL, 10);
+	row->cue.comment      = fields[13][0] ? strdup(fields[13]) : NULL;
+
+	return 0;
+}
+
+//
+// Write GROUP[0..COUNT) (all cues for one track) to TRACK's .DAT and, if
+// present, its .EXT. Returns 1 if at least one file was written, 0 if
+// neither existed / neither write succeeded.
+//
+
+static int apply_cue_group(const rbx_paths_t *paths, const pdb_track_t *track,
+                           const anlz_cue_t *group, uint32_t count)
+{
+	if (!track->analyze_path || !track->analyze_path[0]) {
+		fprintf(stderr, "  track %u: no analysis path, skipped\n", track->id);
+		return 0;
+	}
+
+	char dat_path[PATH_MAX_LEN];
+	build_anlz_path(paths, track->analyze_path, dat_path, sizeof dat_path);
+
+	if (!dat_path[0] || !path_exists(dat_path)) {
+		fprintf(stderr, "  track %u: analysis file not found, skipped\n",
+		        track->id);
+		return 0;
+	}
+
+	int wrote_any = 0;
+
+	if (anlz_write_cues(dat_path, group, count) == 0) {
+		wrote_any = 1;
+	} else {
+		fprintf(stderr, "  track %u: failed writing '%s'\n",
+		        track->id, dat_path);
+	}
+
+	char ext_path[PATH_MAX_LEN];
+	if (build_ext_path(dat_path, ext_path, sizeof ext_path) == 0 &&
+	    path_exists(ext_path)) {
+		if (anlz_write_cues(ext_path, group, count) == 0) {
+			wrote_any = 1;
+		} else {
+			fprintf(stderr, "  track %u: failed writing '%s'\n",
+			        track->id, ext_path);
+		}
+	}
+
+	return wrote_any;
+}
+
+static void cmd_import_cues(const pdb_db_t *db, const rbx_paths_t *paths,
+                            const char *FILE_PATH)
+{
+	FILE *in = fopen(FILE_PATH, "r");
+	if (!in) {
+		fprintf(stderr, "import-cues: cannot open '%s': %s\n",
+		        FILE_PATH, strerror(errno));
+		return;
+	}
+
+	char header[512];
+	if (!fgets(header, sizeof header, in) ||
+	    strcmp(header, CUES_CSV_HEADER) != 0) {
+		fprintf(stderr,
+		        "import-cues: '%s' doesn't look like a cues.csv "
+		        "(unexpected or missing header)\n", FILE_PATH);
+		fclose(in);
+		return;
+	}
+
+	import_row_t *rows = NULL;
+	size_t        num_rows = 0, cap_rows = 0;
+	char          line[8192];
+
+	while (fgets(line, sizeof line, in)) {
+		size_t len = strlen(line);
+		while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+			line[--len] = '\0';
+		if (len == 0)
+			continue;
+
+		if (num_rows >= cap_rows) {
+			size_t new_cap = cap_rows ? cap_rows * 2 : 256;
+			import_row_t *p = realloc(rows, new_cap * sizeof *p);
+			if (!p) {
+				fprintf(stderr, "import-cues: out of memory\n");
+				break;
+			}
+			rows     = p;
+			cap_rows = new_cap;
+		}
+
+		if (parse_import_row(line, &rows[num_rows]) != 0) {
+			fprintf(stderr, "import-cues: skipping malformed line %zu\n",
+			        num_rows + 2);
+			continue;
+		}
+
+		num_rows++;
+	}
+
+	fclose(in);
+
+	if (num_rows == 0) {
+		fprintf(stderr, "import-cues: no cue rows found in '%s'\n", FILE_PATH);
+		free(rows);
+		return;
+	}
+
+	qsort(rows, num_rows, sizeof *rows, cmp_import_row_track_id);
+
+	size_t TRACKS_UPDATED = 0, TRACKS_SKIPPED = 0;
+	uint32_t CUES_WRITTEN = 0;
+
+	printf("Importing cues from %s (%zu rows)\n", FILE_PATH, num_rows);
+	print_bar();
+
+	for (size_t i = 0; i < num_rows; ) {
+		uint32_t id = rows[i].track_id;
+		size_t   j  = i;
+		while (j < num_rows && rows[j].track_id == id)
+			j++;
+
+		const pdb_track_t *track = pdb_find_track(db, id);
+
+		if (track && strcmp(track->file_path ? track->file_path : "",
+		                    rows[i].file_path) != 0)
+			track = NULL;   /* id exists but points at a different file now */
+
+		if (!track) {
+			/* fall back to matching by file path */
+			for (size_t k = 0; k < db->num_tracks; k++) {
+				if (strcmp(db->tracks[k].file_path ? db->tracks[k].file_path : "",
+				          rows[i].file_path) == 0) {
+					track = &db->tracks[k];
+					break;
+				}
+			}
+		}
+
+		if (!track) {
+			fprintf(stderr, "  track %u (%s): no match in this library, skipped\n",
+			        id, rows[i].file_path);
+			TRACKS_SKIPPED++;
+		} else {
+			uint32_t count = (uint32_t)(j - i);
+			anlz_cue_t *group = malloc(count * sizeof(anlz_cue_t));
+			for (uint32_t k = 0; k < count; k++)
+				group[k] = rows[i + k].cue;
+
+			printf("  track %u | %s (%u cues)\n", track->id,
+			       track->title ? track->title : "(no title)", count);
+
+			if (apply_cue_group(paths, track, group, count)) {
+				TRACKS_UPDATED++;
+				CUES_WRITTEN += count;
+			} else {
+				TRACKS_SKIPPED++;
+			}
+
+			free(group);
+		}
+
+		i = j;
+	}
+
+	for (size_t i = 0; i < num_rows; i++)
+		free(rows[i].cue.comment);
+	free(rows);
+
+	print_bar();
+	printf("updated %zu tracks (%u cues), skipped %zu\n",
+	       TRACKS_UPDATED, CUES_WRITTEN, TRACKS_SKIPPED);
+}
+
+//
 // Subcommand: history
 //
 
@@ -1918,8 +2366,9 @@ static void debug_anlz(const char *path)
 		printf("\nCue points:\n");
 		for (uint32_t i = 0; i < anlz->num_cues; i++) {
 			const anlz_cue_t *c = &anlz->cues[i];
-			printf("  [%u] hot=%u type=%u time=%u loop=%u rgb=(%u,%u,%u)",
-			       i, c->hot_cue, c->type, c->time_ms, c->loop_time_ms,
+			printf("  [%u] hot=%u type=%u time=%u is_loop=%u loop=%u color_id=%u rgb=(%u,%u,%u)",
+			       i, c->hot_cue, c->type, c->time_ms, c->is_loop,
+			       c->loop_time_ms, c->color_id,
 			       c->color_r, c->color_g, c->color_b);
 			if (c->comment)
 				printf(" comment=\"%s\"", c->comment);
@@ -2069,6 +2518,14 @@ static void usage(const char *prog)
 	        "  export-track <id> [<id-end>] [--out <dir>]\n"
 	        "                          copy one track, or an inclusive id\n"
 	        "                          range, flat into <dir> (default cwd)\n"
+	        "  export-cues [--out <dir>]\n"
+	        "                          write every track's hot/memory cues\n"
+	        "                          (with title/artist/path) to\n"
+	        "                          <dir>/cues.csv (dir defaults to cwd)\n"
+	        "  import-cues <file>      write cues from a cues.csv back into\n"
+	        "                          the matching tracks' analysis files;\n"
+	        "                          each write keeps a '.bak' of the\n"
+	        "                          original before replacing it\n"
 	        "\n"
 	        "Debug mode (raw file inspection):\n"
 	        "  %s --debug pdb <file>   dump raw PDB file\n"
@@ -2119,7 +2576,8 @@ int main(int argc, char *argv[])
 	static const char * const SUBCMDS[] = {
 		"tracks", "playlists", "playlist", "track",
 		"history", "search", "play", "settings",
-		"export", "export-tracks", "export-playlists", "export-track", NULL
+		"export", "export-tracks", "export-playlists", "export-track",
+		"export-cues", "import-cues", NULL
 	};
 
 	/*
@@ -2341,6 +2799,20 @@ int main(int argc, char *argv[])
 				cmd_export_track(db, &paths,
 				                 (uint32_t)v1, (uint32_t)v2, OUT);
 			}
+		}
+	} else if (strcmp(subcmd, "export-cues") == 0) {
+		const char *OUT   = NULL;
+		int         CLEAN = 0;   /* unused by cmd_export_cues, kept for parse_export_opts */
+
+		if (parse_export_opts(argc, argv, arg3_idx, argc, &OUT, &CLEAN) == 0)
+			cmd_export_cues(db, &paths, OUT);
+	} else if (strcmp(subcmd, "import-cues") == 0) {
+		if (argc <= arg3_idx) {
+			fprintf(stderr,
+			        "import-cues: missing file\n"
+			        "usage: import-cues <cues.csv>\n");
+		} else {
+			cmd_import_cues(db, &paths, argv[arg3_idx]);
 		}
 	} else {
 		fprintf(stderr, "unknown command '%s'\n", subcmd);

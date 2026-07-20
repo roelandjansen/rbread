@@ -1,8 +1,10 @@
 # rbxread
 
-Read-only C library and CLI tool for inspecting Pioneer rekordbox USB
-library exports. Targets CDJ-900NXS / DJM-900NXS gear using the legacy
-**Device Library** format (export.pdb).
+C library and CLI tool for inspecting Pioneer rekordbox USB library
+exports, and for round-tripping hot cues / memory cues via
+`export-cues` / `import-cues`. Everything else stays read-only. Targets
+CDJ-900NXS / DJM-900NXS gear using the legacy **Device Library** format
+(export.pdb).
 
 No dependencies beyond libc and iconv (part of glibc). No Python, no Perl,
 no scripts.
@@ -96,14 +98,18 @@ length.
 
 | Tag | Contents |
 |-----|----------|
-| PBPM | Beat grid (array of beat entries: beat-within-bar, BPM×100, ms offset) |
+| PQTZ | Beat grid (array of beat entries: beat-within-bar, BPM×100, ms offset) |
 | PCOB | Cue list v1 (memory cues + hot cues A–H, time, loop point) |
-| PCO2 | Cue list v2 / extended (adds colour, UTF-16LE comment) |
-| PPTH | Track file path (UTF-16LE) |
+| PCO2 | Cue list v2 / extended (adds colour, UTF-16BE comment) |
+| PPTH | Track file path (UTF-16BE) |
 | PWAV | Monochrome waveform preview (400 bytes, 1 byte per column) |
 
 The CDJ-900NXS reads from `.DAT` only. `.EXT` sections (PWV4, PWV5, PSSI)
 require Nexus 2 or later hardware.
+
+`export-cues` / `import-cues` can also *write* PCOB/PCO2 back into
+existing `.DAT`/`.EXT` files (see Usage below); every other section is
+copied through byte-for-byte.
 
 ---
 
@@ -148,6 +154,12 @@ Requires gcc and glibc (iconv included). Tested on Linux x86-64.
 # inspect an ANLZ analysis file
 ./rbxread /mnt/usb/PIONEER/rekordbox/export.pdb anlz \
   /mnt/usb/PIONEER/USBANLZ/P016/0000875E/ANLZ0000.DAT
+
+# export every track's cues to CSV
+./rbxread /mnt/usb export-cues --out ~/backups
+
+# write cues from a CSV back into the matching tracks (keeps .bak files)
+./rbxread /mnt/usb import-cues ~/backups/cues.csv
 ```
 
 ---
@@ -175,6 +187,13 @@ Makefile
 - Track row field offsets are derived from community reverse-engineering and
   may be incorrect for unusual rekordbox versions. Always mount the USB
   read-only when testing.
+- `import-cues` writes real analysis files. It self-verifies each rebuilt
+  file by re-parsing it before touching disk, and keeps a `.bak` of
+  whatever it replaces, but several bytes in the on-disk cue format are
+  documented upstream as observed-but-unexplained rather than fully
+  specified. Test on a spare USB stick before relying on it for a gig.
+- The legacy `.DAT` cue entry format has no fields for color or comment
+  text; those only round-trip through a track's `.EXT` file.
 
 ---
 
